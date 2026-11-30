@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 
 # shellcheck source=scripts/core/common.sh
-source "${PROJECT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}/scripts/core/common.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 # shellcheck source=scripts/core/config.sh
-source "${PROJECT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}/scripts/core/config.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/config.sh"
 
 GEO_ASSET_DOWNLOADS=(
   "resources/geo/Country.mmdb https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country.mmdb"
@@ -557,7 +557,8 @@ ensure_runtime_config_ready() {
   config_file="$RUNTIME_DIR/config.yaml"
   last_file="$RUNTIME_DIR/config.last.yaml"
 
-  if [ -s "$config_file" ] && test_runtime_config "$config_file" >/dev/null 2>&1; then
+  if [ -s "$config_file" ] && ensure_proxy_config_authentication "$config_file" \
+    && test_runtime_config "$config_file" >/dev/null 2>&1; then
     write_runtime_event_value "RUNTIME_LAST_FALLBACK_USED" "false"
     write_runtime_event_value "RUNTIME_LAST_FALLBACK_TIME" ""
     write_runtime_event_value "RUNTIME_LAST_FALLBACK_REASON" ""
@@ -571,8 +572,8 @@ ensure_runtime_config_ready() {
 
   [ -s "$last_file" ] || die "当前配置不可用，且不存在可回退的最后成功配置：$last_file"
 
-  if test_runtime_config "$last_file" >/dev/null 2>&1; then
-    cp -f "$last_file" "$config_file"
+  if ensure_proxy_config_authentication "$last_file" && test_runtime_config "$last_file" >/dev/null 2>&1; then
+    write_installed_file "$config_file" 600 < "$last_file" || return 1
     now="$(now_datetime)"
     write_runtime_event_value "RUNTIME_LAST_FALLBACK_USED" "true"
     write_runtime_event_value "RUNTIME_LAST_FALLBACK_TIME" "$now"
@@ -756,7 +757,7 @@ prepare_runtime_start() {
     ensure_mihomo_geodata_ready "$config_file" || die "因 GEOIP 依赖未就绪，当前配置无法启动：$config_file"
   fi
 
-  ensure_runtime_config_ready
+  ensure_runtime_config_ready || die "无法准备包含代理认证的运行配置"
   ensure_mihomo_geodata_ready "$config_file" || die "因 GEOIP 依赖未就绪，当前配置无法启动：$config_file"
 }
 

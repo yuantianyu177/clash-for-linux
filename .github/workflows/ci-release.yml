@@ -1,0 +1,109 @@
+name: CI and Release
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check Bash syntax
+        run: git ls-files -z '*.sh' | xargs -0 -n 1 bash -n
+      - name: Prepare test dependencies
+        env:
+          CLASH_GH_PROXY_ENABLED: 'false'
+        run: |
+          if ! command -v zsh >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y zsh
+          fi
+
+          source scripts/core/runtime.sh
+          init_project_context "$GITHUB_WORKSPACE"
+          RUNTIME_DIR="$(mktemp -d)"
+          BIN_DIR="$RUNTIME_DIR/bin"
+          LOG_DIR="$RUNTIME_DIR/logs"
+          mkdir -p "$BIN_DIR" "$LOG_DIR"
+          resolve_yq
+          printf 'CLASH_TEST_YQ_BIN=%s\n' "$(yq_bin)" >> "$GITHUB_ENV"
+      - name: Run regression checks
+        run: |
+          for check in scripts/dev/check-*.sh; do
+            printf '::group::%s\n' "$check"
+            bash "$check"
+            echo '::endgroup::'
+          done
+
+  package:
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64, armv7]
+    env:
+      TARGET_ARCH: ${{ matrix.arch }}
+      CLASH_GH_PROXY_ENABLED: 'false'
+      CLASH_DOWNLOAD_CONNECT_TIMEOUT: '30'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build release archive
+        run: bash scripts/package-release.sh "$TARGET_ARCH" dist
+      - name: Verify installation from the archive
+        run: bash .github/scripts/check-release-install.sh "dist/clash-for-linux-$TARGET_ARCH.tar.gz" "$TARGET_ARCH"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: clash-for-linux-${{ matrix.arch }}
+          path: dist/clash-for-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.ref }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: clash-for-linux-*
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: dist
+        run: |
+          archives=(
+            clash-for-linux-amd64.tar.gz
+            clash-for-linux-arm64.tar.gz
+            clash-for-linux-armv7.tar.gz
+          )
+          sha256sum "${archives[@]}" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            "${archives[@]}" SHA256SUMS

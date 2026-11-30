@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # shellcheck source=scripts/core/common.sh
-source "${PROJECT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}/scripts/core/common.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 config_tmp_dir() {
   echo "$RUNTIME_DIR/tmp"
@@ -301,6 +301,11 @@ config_ipv6_mode() {
 set_config_ipv6_mode() {
   local mode="$1"
 
+  if [ -n "${PROJECT_SETTINGS_FILE:-}" ]; then
+    write_project_setting CLASH_IPV6 "$mode"
+    return $?
+  fi
+
   case "$mode" in
     true|false)
       write_env_value "CLASH_IPV6" "$mode"
@@ -423,6 +428,11 @@ config_allow_lan() {
   local file="$CONFIG_DIR/template.yaml"
   local value
 
+  if [ -n "${CLASH_ALLOW_LAN:-}" ]; then
+    config_bool_env_value CLASH_ALLOW_LAN true
+    return 0
+  fi
+
   ensure_config_files
   value="$("$(yq_bin)" eval '.["allow-lan"]' "$file" 2>/dev/null | head -n 1)"
   case "$value" in
@@ -440,6 +450,11 @@ set_config_allow_lan() {
     true|false) ;;
     *) die "allow-lan 只允许 true 或 false" ;;
   esac
+
+  if [ -n "${PROJECT_SETTINGS_FILE:-}" ]; then
+    write_project_setting CLASH_ALLOW_LAN "$value"
+    return $?
+  fi
 
   ensure_config_files
   ALLOW_LAN_VALUE="$value" "$(yq_bin)" eval -i '
@@ -933,12 +948,78 @@ normalize_runtime_config() {
 }
 
 generate_secure_secret() {
+  local bytes="${1:-8}"
+
   if command -v openssl >/dev/null 2>&1; then
-    openssl rand -hex 8 2>/dev/null | head -n 1
+    openssl rand -hex "$bytes" 2>/dev/null | head -n 1
     return 0
   fi
 
-  head -c 8 /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n'
+  head -c "$bytes" /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n'
+}
+
+ensure_default_proxy_credentials() {
+  local file="$RUNTIME_DIR/proxy-auth" password temporary_file
+
+  if [ ! -e "$file" ]; then
+    mkdir -p "$RUNTIME_DIR" || return 1
+    password="$(generate_secure_secret 16)" || return 1
+    [[ "$password" =~ ^[0-9a-f]{32}$ ]] || return 1
+    temporary_file="$(mktemp "$file.XXXXXX")" || return 1
+    if ! printf 'clash:%s\n' "$password" > "$temporary_file"; then
+      rm -f "$temporary_file"
+      return 1
+    fi
+    # Keep the credential chosen by the first writer if two builds start together.
+    ln "$temporary_file" "$file" 2>/dev/null || true
+    rm -f "$temporary_file"
+  fi
+
+  chmod 600 "$file" || return 1
+  IFS= read -r password < "$file" || return 1
+  [[ "$password" =~ ^clash:[0-9a-f]{32}$ ]] || return 1
+  printf '%s\n' "$password"
+}
+
+proxy_config_credentials() {
+  local file="${1:-$(runtime_config_file)}" credentials entry
+  [ -s "$file" ] || return 1
+
+  credentials="$("$(yq_bin)" eval -r '.authentication[]' "$file")" || return 2
+  while IFS= read -r entry; do
+    if [[ "$entry" == ?*:?* && "$entry" != :* && "$entry" != *[[:cntrl:]]* ]]; then
+      printf '%s\n' "$entry"
+      return 0
+    fi
+  done <<< "$credentials"
+  return 1
+}
+
+proxy_config_auth_ready() {
+  local file="$1" bypass_count
+
+  proxy_config_credentials "$file" >/dev/null || return 1
+  bypass_count="$("$(yq_bin)" eval '(.["skip-auth-prefixes"] // []) | length' "$file")" || return 1
+  [ "$bypass_count" = 0 ]
+}
+
+ensure_proxy_config_authentication() {
+  local file="$1" credential
+
+  chmod 600 "$file" || return 1
+  if proxy_config_auth_ready "$file"; then
+    return 0
+  fi
+
+  if proxy_config_credentials "$file" >/dev/null; then
+    "$(yq_bin)" eval -i '.["skip-auth-prefixes"] = []' "$file"
+  else
+    credential="$(ensure_default_proxy_credentials)" || return 1
+    PROXY_CREDENTIAL="$credential" "$(yq_bin)" eval -i '
+      .authentication = [strenv(PROXY_CREDENTIAL)] |
+      .["skip-auth-prefixes"] = []
+    ' "$file"
+  fi
 }
 
 is_valid_controller_secret() {
@@ -4100,10 +4181,40 @@ fetch_subscription_source() {
   return 1
 }
 
+apply_project_runtime_preferences() {
+  local source_file="$1" candidate_file="$2" expression
+  local -a overrides=()
+
+  [ "${PROJECT_SETTINGS_ACTIVE:-false}" = "true" ] || return 0
+  if project_setting_is_configured MIXED_PORT; then
+    overrides+=('.["mixed-port"] = $settings.["mixed-port"]')
+  fi
+  if project_setting_is_configured EXTERNAL_CONTROLLER; then
+    overrides+=('.["external-controller"] = $settings.["external-controller"]')
+  fi
+  if project_setting_is_configured CLASH_DNS_PORT; then
+    overrides+=('.dns.listen = $settings.dns.listen')
+  fi
+  if project_setting_is_configured CLASH_ALLOW_LAN; then
+    overrides+=('.["allow-lan"] = $settings.["allow-lan"]')
+  fi
+  if project_setting_is_configured CLASH_IPV6; then
+    overrides+=('.ipv6 = $settings.ipv6' '.dns.ipv6 = $settings.dns.ipv6')
+  fi
+  [ "${#overrides[@]}" -gt 0 ] || return 0
+
+  expression='load(strenv(SETTINGS_SOURCE)) as $settings'
+  local override
+  for override in "${overrides[@]}"; do
+    expression+=" | $override"
+  done
+  SETTINGS_SOURCE="$source_file" "$(yq_bin)" eval -i "$expression" "$candidate_file"
+}
+
 generate_config() {
   local active_source
   local fetch_reason="${1:-auto}"
-  local out_file="$RUNTIME_DIR/config.yaml"
+  local staged_output="${2:-}" out_file="$RUNTIME_DIR/config.yaml"
   local tmp_dir source_file candidate_file
   local selected_csv="" included_csv="" failed_csv=""
 
@@ -4114,6 +4225,10 @@ generate_config() {
 
   mkdir -p "$RUNTIME_DIR" "$(config_tmp_dir)"
   tmp_dir="$(config_tmp_dir)"
+  if [ -n "$staged_output" ]; then
+    out_file="$staged_output"
+    tmp_dir="$(dirname "$staged_output")"
+  fi
   source_file="$tmp_dir/source-${active_source}.yaml"
   candidate_file="$tmp_dir/runtime-candidate-${active_source}.yaml"
 
@@ -4156,8 +4271,10 @@ generate_config() {
 
   included_csv="$active_source"
 
-  cp -f "$source_file" "$candidate_file"
-  if ! apply_runtime_mixin "$candidate_file"; then
+  write_installed_file "$candidate_file" 600 < "$source_file" || return 1
+  if ! apply_runtime_mixin "$candidate_file" \
+    || ! apply_project_runtime_preferences "$source_file" "$candidate_file" \
+    || ! ensure_proxy_config_authentication "$candidate_file"; then
     rm -f "$candidate_file" 2>/dev/null || true
     fail_build_with_detail \
       "apply-runtime-mixin" \
@@ -4167,10 +4284,19 @@ generate_config() {
       "$selected_csv" \
       "$included_csv" \
       "$failed_csv" \
-      "运行配置生成失败：mixin 应用失败"
+      "运行配置生成失败：mixin 或代理认证配置失败"
+  fi
+  if [ -n "$staged_output" ]; then
+    test_runtime_config "$candidate_file" || return 1
+    mv -f "$candidate_file" "$out_file"
+    return $?
   fi
   mv -f "$candidate_file" "$out_file"
-  cp -f "$out_file" "$RUNTIME_DIR/config.last.yaml"
+  write_installed_file "$RUNTIME_DIR/config.last.yaml" 600 < "$out_file"
+  write_runtime_value RUNTIME_CONFIG_KERNEL "$(runtime_kernel_type)"
+  if [ "${PROJECT_SETTINGS_ACTIVE:-false}" = "true" ]; then
+    record_runtime_settings || return 1
+  fi
   save_build_stage_snapshot "active-source-ready" "$source_file"
 
   record_build_success \

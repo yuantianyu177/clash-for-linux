@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 
 # shellcheck source=scripts/core/common.sh
-source "${PROJECT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}/scripts/core/common.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 # shellcheck source=scripts/core/runtime.sh
-source "${PROJECT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}/scripts/core/runtime.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/runtime.sh"
 # shellcheck source=scripts/core/config.sh
-source "${PROJECT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}/scripts/core/config.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/config.sh"
 
 ensure_git_ready() {
+  if [ -f "$PROJECT_DIR/RELEASE" ]; then
+    die_state "当前使用 Release 安装包" "请从 GitHub Releases 下载新版，按 README 中的发布包升级步骤安装"
+  fi
+
   command -v git >/dev/null 2>&1 || die "当前系统缺少 git"
 
   git -C "$PROJECT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
@@ -83,7 +87,11 @@ refresh_installed_entry_files() {
   # shellcheck source=scripts/core/common.sh
   source "$PROJECT_DIR/scripts/core/common.sh"
 
-  info "正在刷新命令入口、shell profile 与运行后端入口"
+  source "$PROJECT_DIR/scripts/init/systemd.sh"
+  source "$PROJECT_DIR/scripts/init/systemd-user.sh"
+  source "$PROJECT_DIR/scripts/init/script.sh"
+
+  info "正在刷新命令、Shell 集成与运行后端入口"
   install_clashctl_entry
   install_shell_alias_entry
   install_runtime_entry
@@ -175,6 +183,7 @@ upgrade_runtime_kernel() {
       ;;
   esac
 
+  write_runtime_value RUNTIME_CONFIG_KERNEL "$target_kernel"
   if [ "$was_running" = "true" ]; then
     info "检测到当前内核正在运行，正在重启服务"
     service_restart

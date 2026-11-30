@@ -10,14 +10,34 @@ source "$PROJECT_DIR/scripts/core/common.sh"
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
 
-fixture_bin="$tmp_dir/bin"
-mkdir -p "$fixture_bin"
-
-command_install_dir() { printf '%s\n' "$fixture_bin"; }
-ensure_command_install_dir_in_shell_path() { :; }
-remove_alias_command_wrappers() { :; }
+export HOME="$tmp_dir/home with spaces"
+export PATH="/usr/bin:/bin"
+INSTALL_SCOPE="user"
+fixture_bin="$HOME/.local/bin"
+mkdir -p "$HOME"
+printf '%s\n' '# existing Bash config' > "$HOME/.bashrc"
 
 install_clashctl_entry
+install_shell_alias_entry
+
+if [ "$(cat "$HOME/.bashrc")" != '# existing Bash config' ] \
+  || [ -e "$HOME/.zshrc" ] || [ -e "$HOME/.profile" ]; then
+  echo "not ok - installation should leave shell startup files alone" >&2
+  exit 1
+fi
+
+if [ ! -f "$HOME/.local/lib/clash-for-linux/scripts/core/clashctl.sh" ] \
+  || [ ! -f "$HOME/.local/share/clash-for-linux/completion.bash" ]; then
+  echo "not ok - install should place command implementation and resources under lib and share" >&2
+  exit 1
+fi
+
+export PATH="$fixture_bin:$PATH"
+profile_file="$(clashctl shell-init)"
+if [ "$profile_file" != "$HOME/.local/share/clash-for-linux/profile.sh" ]; then
+  echo "not ok - shell-init should locate the installed integration" >&2
+  exit 1
+fi
 
 for command_name in clash clashctl clashctl-bin; do
   if [ ! -x "$fixture_bin/$command_name" ]; then
@@ -26,7 +46,7 @@ for command_name in clash clashctl clashctl-bin; do
   fi
 done
 
-primary_help="$("$fixture_bin/clash" --help)"
+primary_help="$(bash --noprofile --norc -c 'clash --help')"
 compat_help="$("$fixture_bin/clashctl" --help)"
 
 if ! printf '%s\n' "$primary_help" | grep -Fq "clash <command>"; then
@@ -84,6 +104,15 @@ if [ "$shell_output" != "status" ]; then
 fi
 
 remove_clashctl_entry
+remove_clashctl_completion
+remove_shell_alias_entry
+
+if [ -e "$HOME/.local/lib/clash-for-linux" ] \
+  || [ -e "$HOME/.local/share/clash-for-linux" ] \
+  || [ -e "$fixture_bin/clashon" ]; then
+  echo "not ok - uninstall should remove installed libraries, resources, and shortcuts" >&2
+  exit 1
+fi
 
 for command_name in clash clashctl clashctl-bin; do
   if [ -e "$fixture_bin/$command_name" ]; then

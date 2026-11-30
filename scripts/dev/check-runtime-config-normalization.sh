@@ -198,6 +198,39 @@ normalize_runtime_config "$default_config"
 assert_file_yq "auto keeps kernel IPv6 default enabled" "$default_config" '.ipv6' "true"
 assert_file_yq "auto keeps legacy DNS IPv6 default disabled" "$default_config" '.dns.ipv6' "false"
 
+# shellcheck source=../core/settings.sh
+source "$PROJECT_DIR/scripts/core/settings.sh"
+mixed_runtime_file="$tmp_dir/mixin-output.yaml"
+cp "$default_config" "$mixed_runtime_file"
+"$BIN_DIR/yq" eval -i '
+  .["mixed-port"] = 17990 | .["allow-lan"] = true | .mode = "global"
+' "$mixed_runtime_file"
+PROJECT_SETTINGS_ACTIVE=true PROJECT_SETTINGS_KEYS=' MIXED_PORT CLASH_ALLOW_LAN ' \
+  apply_project_runtime_preferences "$default_config" "$mixed_runtime_file"
+assert_file_yq "explicit XDG port overrides mixin" "$mixed_runtime_file" '.["mixed-port"]' "7891"
+assert_file_yq "explicit XDG LAN setting overrides mixin" "$mixed_runtime_file" '.["allow-lan"]' "false"
+assert_file_yq "unrelated mixin settings are preserved" "$mixed_runtime_file" '.mode' "global"
+
+auth_config="$tmp_dir/legacy-proxy.yaml"
+printf '%s\n' 'mixed-port: 7891' 'skip-auth-prefixes: [127.0.0.0/8, "::1/128"]' > "$auth_config"
+ensure_proxy_config_authentication "$auth_config"
+default_credentials="$(proxy_config_credentials "$auth_config")"
+[[ "$default_credentials" =~ ^clash:[0-9a-f]{32}$ ]]
+[ "$(stat -c %a "$auth_config")" = 600 ]
+[ "$(stat -c %a "$RUNTIME_DIR/proxy-auth")" = 600 ]
+assert_file_yq "localhost cannot bypass proxy authentication" "$auth_config" '.["skip-auth-prefixes"] | length' "0"
+
+printf '%s\n' 'mixed-port: 7892' > "$auth_config"
+ensure_proxy_config_authentication "$auth_config"
+[ "$(proxy_config_credentials "$auth_config")" = "$default_credentials" ]
+echo "ok - a regenerated configuration reuses the private default proxy credential"
+
+printf '%s\n' 'authentication: ["custom:test:password"]' "skip-auth-prefixes: [127.0.0.1/32]" > "$auth_config"
+ensure_proxy_config_authentication "$auth_config"
+[ "$(proxy_config_credentials "$auth_config")" = 'custom:test:password' ]
+proxy_config_auth_ready "$auth_config"
+echo "ok - explicitly configured proxy credentials are preserved"
+
 default_subscription_ua="$(
   unset CLASH_SUBSCRIPTION_UA CLASH_SUB_UA
   subconverter_subscription_user_agent

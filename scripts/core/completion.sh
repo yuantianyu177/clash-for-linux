@@ -193,7 +193,7 @@ _clash_for_linux_complete_config() {
   COMPREPLY=()
 
   if [ "$rel_index" -eq 1 ]; then
-    _clash_for_linux_add_matches "$cur" show explain regen kernel
+    _clash_for_linux_add_matches "$cur" path show explain regen kernel
     return 0
   fi
 
@@ -357,7 +357,7 @@ _clash_for_linux_complete_top_level() {
 
   COMPREPLY=()
   _clash_for_linux_add_matches "$cur" \
-    add use ls health select mode test on off status status-next \
+    add use ls health select mode test on off restart exec shell status status-next \
     boot log logs doctor ui secret tun dev config lan ipv6 mixin \
     relay profile sub proxy upgrade update completion help \
     -h --help
@@ -434,6 +434,18 @@ _clash_for_linux_complete_command() {
     mode) _clash_for_linux_complete_mode "$cur" ;;
     test) _clash_for_linux_complete_test "$cur" ;;
     status) _clash_for_linux_complete_status "$cur" ;;
+    proxy)
+      COMPREPLY=()
+      if [ "$rel_index" -eq 1 ]; then
+        _clash_for_linux_add_matches "$cur" credentials
+      fi
+      ;;
+    shell)
+      COMPREPLY=()
+      if [ "$rel_index" -eq 1 ]; then
+        _clash_for_linux_add_matches "$cur" enable disable
+      fi
+      ;;
     boot) _clash_for_linux_complete_boot "$cur" "$rel_index" "$arg1" ;;
     config) _clash_for_linux_complete_config "$cur" "$rel_index" "$arg1" ;;
     lan) _clash_for_linux_complete_lan "$cur" "$rel_index" ;;

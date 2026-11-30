@@ -2,28 +2,34 @@
 set -euo pipefail
 
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
-PROJECT_DIR="$(cd "$(dirname "$SCRIPT_PATH")/../.." && pwd)"
+CODE_DIR="$(cd "$(dirname "$SCRIPT_PATH")/../.." && pwd)"
+PROJECT_DIR="${CLASH_FOR_LINUX_INSTALL_PROJECT_DIR:-$CODE_DIR}"
 
-source "$PROJECT_DIR/scripts/core/common.sh"
-source "$PROJECT_DIR/scripts/core/runtime.sh"
-source "$PROJECT_DIR/scripts/core/config.sh"
-source "$PROJECT_DIR/scripts/core/completion.sh"
-source "$PROJECT_DIR/scripts/core/proxy.sh"
-source "$PROJECT_DIR/scripts/core/update.sh"
-source "$PROJECT_DIR/scripts/init/systemd.sh"
-source "$PROJECT_DIR/scripts/init/systemd-user.sh"
-source "$PROJECT_DIR/scripts/init/script.sh"
+source "$CODE_DIR/scripts/core/common.sh"
+source "$CODE_DIR/scripts/core/runtime.sh"
+source "$CODE_DIR/scripts/core/config.sh"
+source "$CODE_DIR/scripts/core/settings.sh"
+source "$CODE_DIR/scripts/core/completion.sh"
+source "$CODE_DIR/scripts/core/proxy.sh"
+source "$CODE_DIR/scripts/core/update.sh"
+source "$CODE_DIR/scripts/init/systemd.sh"
+source "$CODE_DIR/scripts/init/systemd-user.sh"
+source "$CODE_DIR/scripts/init/script.sh"
 
 usage() {
   cat <<EOF
 🐱 Clash 控制台
 
 Usage:
-  clashon                        🚀 开启代理
-  clashoff                       ⛔ 关闭代理
-  clash <command>
+  clash <command> [args]
 
 🚀 Main Path:
+  on                             🚀 开启代理
+  off                            ⛔ 关闭代理
+  restart                        🔄 重启代理并应用已保存的配置
+  exec [命令 [参数...]]          🌐 通过代理执行命令或进入代理 Shell
+  shell enable|disable           💡 管理新终端的自动代理
+  proxy credentials              🔑 查看代理端口用户名和密码
   add                            ➕ 添加订阅
   add local                      ➕ 从 runtime/subscriptions 导入本地订阅
   use                            💱 切换订阅
@@ -33,6 +39,7 @@ Usage:
 
 🧩 Config:
   config                         🧩 配置编译管理
+  config path                    📁 显示可编辑的配置文件路径
   config kernel mihomo|clash     🧩 切换指定内核
   mixin                          🧩 Mixin 配置管理
   relay                          🔗 多跳节点管理
@@ -42,12 +49,12 @@ Usage:
 
 📦 Subscription:
   config show                    📡 查看当前订阅
-  sub update                     🔄 更新当前订阅（兼容：clashsub update）
+  sub update                     🔄 更新当前订阅
   ls                             📜 查看订阅列表
   sub                            📡 订阅管理（更新 / 启用 / 禁用 / 重命名 / 删除）
 
 🕹️  Control:
-  clashui                        🕹️  查看 Web 控制台
+  ui                             🕹️  查看 Web 控制台
   secret                         🔑 查看或设置 Web 密钥
   lan on|off|status              🏠 开启 / 关闭局域网代理
   ipv6 on|off|auto|status        🌐 管理内核与 DNS IPv6
@@ -92,9 +99,16 @@ EOF
 }
 
 prepare() {
+  local mode="${1:-load}" deployed_kernel
+
   init_project_context "$PROJECT_DIR"
-  load_env_if_exists
-  detect_install_scope auto
+  load_project_settings "${CLASH_FOR_LINUX_INSTALL_SCOPE:-auto}" "$mode"
+  if [ "$mode" = "ignore" ]; then
+    deployed_kernel="$(read_runtime_value RUNTIME_CONFIG_KERNEL 2>/dev/null || true)"
+    if [ -n "$deployed_kernel" ]; then
+      KERNEL_TYPE="$deployed_kernel"
+    fi
+  fi
 }
 
 ensure_add_use_prerequisites() {
@@ -192,9 +206,13 @@ ensure_on_path_ready() {
   ensure_runtime_ports_ready
 }
 
-print_on_feedback() {
+finish_proxy_on() {
+  set_shell_proxy_persist_enabled "true" || ui_warn "无法保存新终端的代理状态"
   ui_blank
-  echo "🐱 已开启代理环境"
+  echo "🐱 ${1:-已开启代理环境}"
+  if [ "${CLASH_ALIAS_CALL:-0}" != "1" ]; then
+    ui_next "在代理 Shell 中执行命令：clash exec。启用新终端自动代理：clash shell enable"
+  fi
   ui_blank
 }
 
@@ -202,18 +220,36 @@ cmd_on() {
   local relay_switch
   local relay_switch_file relay_err_file relay_rc
   local service_action=""
-  local system_proxy_rc system_proxy_degraded="false"
+  local system_proxy_rc config_file
 
   trap 'rc=$?; ui_error "开启代理失败：cmd_on 在第 ${LINENO} 行执行失败：${BASH_COMMAND}（返回码：${rc}）"; ui_next "clash logs service"; exit "$rc"' ERR
 
   prepare
+
+  config_file="$(runtime_config_file)"
+  if [ -s "$config_file" ] && ! status_is_running 2>/dev/null && runtime_settings_changed; then
+    trap - ERR
+    apply_runtime_settings_and_start
+    return $?
+  fi
+  if [ -f "$RUNTIME_DIR/config.last.yaml" ]; then
+    chmod 600 "$RUNTIME_DIR/config.last.yaml" || die "无法保护上次成功的运行配置"
+  fi
+  if [ -s "$config_file" ]; then
+    chmod 600 "$config_file" || die "无法保护运行配置文件的权限：$config_file"
+    if status_is_running 2>/dev/null && ! proxy_config_auth_ready "$config_file"; then
+      info "正在重启内核以启用代理端口认证"
+      service_restart || die_state "代理认证配置重启失败" "clash logs mihomo"
+      wait_runtime_controller_ready 8 || die_state "启用代理认证后控制器未就绪" "clash doctor"
+    fi
+  fi
 
   # fast path 1：代理已经完整开启
   if status_is_running 2>/dev/null \
     && proxy_controller_reachable 2>/dev/null \
     && [ "$(system_proxy_status 2>/dev/null || echo off)" = "on" ] \
     && system_proxy_matches_runtime 2>/dev/null; then
-    print_on_feedback
+    finish_proxy_on
     trap - ERR
     return 0
   fi
@@ -222,7 +258,7 @@ cmd_on() {
   if status_is_running 2>/dev/null \
     && proxy_controller_reachable 2>/dev/null; then
     system_proxy_enable || true
-    print_on_feedback
+    finish_proxy_on
     trap - ERR
     return 0
   fi
@@ -270,33 +306,24 @@ cmd_on() {
   fi
 
   if system_proxy_enable; then
-    system_proxy_degraded="false"
+    :
   else
     system_proxy_rc=$?
-    system_proxy_degraded="true"
     write_runtime_value "RUNTIME_BOOT_PROXY_KEEP" "false" 2>/dev/null || true
 
-    if [ "$system_proxy_rc" -eq 2 ]; then
-      ui_warn "当前环境不支持系统代理持久接管，仅当前 Shell 生效"
+    if [ "$system_proxy_rc" -eq 3 ]; then
+      ui_info "代理端口已启用认证，代理凭据由当前用户的 Shell 集成或 clash exec 提供"
+    elif [ "$system_proxy_rc" -eq 2 ]; then
+      ui_warn "当前环境不支持系统代理持久接管"
       ui_next "开机代理保持不可用；如需持久接管，请使用可写的 $(system_proxy_env_file)"
     else
-      ui_warn "系统代理持久接管写入失败，仅当前 Shell 生效"
+      ui_warn "系统代理持久接管写入失败"
       ui_next "clash doctor"
     fi
   fi
 
   load_system_state
-  print_on_feedback
-
-  if [ "${CLASH_ALIAS_CALL:-0}" != "1" ]; then
-    if [ "$system_proxy_degraded" = "true" ]; then
-      ui_warn "当前通过 clash 子进程执行，不能修改当前 Shell 代理变量"
-    else
-      ui_warn "当前通过 clash 子进程执行，已开启系统代理，但不会修改当前终端的 Shell 变量"
-    fi
-    ui_next "当前终端如需立即生效：重新打开终端后使用 clashon，或手动 source shell 入口"
-    ui_blank
-  fi
+  finish_proxy_on
 
   if [ "$RUNTIME_STATE" = "degraded" ]; then
     ui_warn "代理内核已启动，但控制器暂不可访问"
@@ -308,11 +335,88 @@ cmd_on() {
   return 0
 }
 
+apply_runtime_settings_and_start() (
+  local config_file stage_dir previous_kernel desired_kernel service_action=service_start
+
+  config_file="$(runtime_config_file)"
+  previous_kernel="$(read_runtime_value RUNTIME_CONFIG_KERNEL 2>/dev/null || true)"
+  [ -n "$previous_kernel" ] || previous_kernel="$(read_runtime_value KERNEL_TYPE_INSTALLED 2>/dev/null || true)"
+  [ -n "$previous_kernel" ] || previous_kernel="$(runtime_kernel_type)"
+  desired_kernel="$(runtime_kernel_type)"
+  if status_is_running 2>/dev/null; then
+    service_action=service_restart
+  fi
+
+  stage_dir="$(mktemp -d "$RUNTIME_DIR/.settings.XXXXXX")" || die "无法创建运行配置暂存目录"
+  trap 'rm -rf "$stage_dir"' EXIT
+  write_installed_file "$stage_dir/previous.yaml" 600 < "$config_file" \
+    || die "无法备份当前运行配置"
+  info "正在根据已保存的设置生成并校验配置"
+  if ! (resolve_runtime_kernel && generate_config auto "$stage_dir/desired.yaml"); then
+    die_state "新配置未通过校验，保留上一份运行配置" "检查 clash config path 指向的文件"
+  fi
+
+  if write_installed_file "$config_file" 600 < "$stage_dir/desired.yaml" \
+    && write_runtime_value RUNTIME_CONFIG_KERNEL "$desired_kernel" \
+    && "$service_action" && wait_runtime_controller_ready 8 \
+    && cmp -s "$config_file" "$stage_dir/desired.yaml"; then
+    write_installed_file "$RUNTIME_DIR/config.last.yaml" 600 < "$config_file" \
+      || ui_warn "无法保存最后成功的运行配置"
+    record_runtime_settings || ui_warn "无法记录已应用的设置"
+    mark_runtime_config_source "build-active" || true
+    system_proxy_enable || true
+    finish_proxy_on "已应用配置并启动代理"
+    return 0
+  fi
+
+  service_stop || true
+  if ! write_installed_file "$config_file" 600 < "$stage_dir/previous.yaml" \
+    || ! write_runtime_value RUNTIME_CONFIG_KERNEL "$previous_kernel"; then
+    die_state "应用新配置失败，恢复旧配置时发生错误" "clash doctor"
+  fi
+  if [ "$service_action" = "service_restart" ]; then
+    if ! KERNEL_TYPE="$previous_kernel" service_start || ! wait_runtime_controller_ready 8; then
+      die_state "已恢复旧配置，但旧内核启动失败" "clash logs mihomo"
+    fi
+  fi
+  die_state "应用新配置失败，已恢复上一份运行配置" "clash logs mihomo"
+)
+
+cmd_restart() {
+  case "${1:-}" in
+    -h|--help)
+      printf '%s\n' '用法：clash restart' '重新启动代理并应用已保存的配置。'
+      return 0
+      ;;
+    "") ;;
+    *) die_usage "restart 参数不合法" "clash restart" ;;
+  esac
+
+  prepare
+  if ! status_is_running 2>/dev/null; then
+    cmd_on
+    return $?
+  fi
+  if runtime_settings_changed && [ -s "$(runtime_config_file)" ]; then
+    apply_runtime_settings_and_start
+    return $?
+  fi
+
+  service_restart && wait_runtime_controller_ready 8 \
+    || die_state "代理重启失败或控制器未就绪" "clash logs mihomo"
+  system_proxy_enable || true
+  finish_proxy_on "代理已重启"
+}
+
 cmd_off() {
   local system_proxy_rc stop_rc
   local system_proxy_state_before system_proxy_cleanup_blocked="false"
 
-  prepare
+  prepare ignore
+
+  if [ -n "$RUNTIME_DIR" ] && shell_proxy_persist_enabled; then
+    set_shell_proxy_persist_enabled "false" || true
+  fi
 
   system_proxy_state_before="$(system_proxy_status 2>/dev/null || echo off)"
 
@@ -470,7 +574,7 @@ cmd_ui() {
       ;;
     未运行)
       ui_warn "当前代理未启动"
-      ui_next "clashon"
+      ui_next "clash on"
       ui_blank
       return 1
       ;;
@@ -1056,7 +1160,7 @@ system_state_default_action() {
       if [ "$SUBSCRIPTION_STATE" = "missing" ]; then
         echo "clash add <订阅链接>"
       else
-        echo "clashon"
+        echo "clash on"
       fi
       ;;
     broken)
@@ -1138,7 +1242,7 @@ system_state_recommendation_lines() {
       if [ "$SUBSCRIPTION_STATE" = "missing" ]; then
         echo "1. clash add <订阅链接>"
       else
-        echo "1. clashon"
+        echo "1. clash on"
         echo "2. clash status"
       fi
       ;;
@@ -1480,7 +1584,7 @@ print_select_context() {
 
   if ! status_is_running; then
     ui_kv "❗" "代理状态" "未运行"
-    ui_next "clashon"
+    ui_next "clash on"
     ui_blank
     return 1
   fi
@@ -1599,7 +1703,7 @@ cmd_mode() {
   prepare
 
   if ! status_is_running; then
-    die_state "代理内核未运行" "clashon"
+    die_state "代理内核未运行" "clash on"
   fi
 
   if ! proxy_controller_reachable 2>/dev/null; then
@@ -1645,7 +1749,6 @@ test_usage() {
 Usage:
   clash test
   clash test <策略组>
-  clashtest [策略组]
 
 Examples:
   clash test
@@ -1693,7 +1796,7 @@ cmd_test() {
   prepare
 
   if ! status_is_running; then
-    die_state "代理内核未运行" "clashon"
+    die_state "代理内核未运行" "clash on"
   fi
 
   if ! proxy_controller_reachable 2>/dev/null; then
@@ -2275,7 +2378,8 @@ status_local_proxy_http_url() {
 current_process_proxy_env_text() {
   local expected value
 
-  expected="$(status_local_proxy_http_url 2>/dev/null || true)"
+  expected="$(proxy_environment_values 2>/dev/null || true)"
+  expected="${expected%%$'\t'*}"
   [ -n "${expected:-}" ] || {
     echo "unknown"
     return 0
@@ -2385,7 +2489,7 @@ connectivity_next_action() {
       echo "clash select"
       ;;
     runtime_stopped)
-      echo "clashon"
+      echo "clash on"
       ;;
     mixed_port_bind_denied|mixed_port_address_in_use|mixed_port_bind_failed)
       mixed_port_bind_next_action 2>/dev/null || echo "clash logs mihomo"
@@ -2403,13 +2507,13 @@ connectivity_next_action() {
       echo "clash status --verbose"
       ;;
     system_proxy_unsupported|local_proxy_ready_system_proxy_unsupported)
-      echo "浏览器/应用手动设置代理，或在当前 Shell 使用 clashon"
+      echo "浏览器可手动设置代理，终端可执行 clash exec"
       ;;
     system_proxy_off|local_proxy_ready_system_proxy_off)
-      echo "浏览器/应用手动设置代理，或在当前 Shell 使用 clashon"
+      echo "浏览器可手动设置代理，终端可执行 clash exec"
       ;;
     system_proxy_mismatch|local_proxy_ready_system_proxy_mismatch)
-      echo "clashoff && clashon"
+      echo "clash off && clash on"
       ;;
     *)
       echo "clash doctor"
@@ -3030,7 +3134,7 @@ print_status_summary_verbose() {
 }
 
 cmd_status() {
-  prepare
+  prepare ignore
 
   case "${1:-}" in
     --verbose|-v)
@@ -3112,8 +3216,7 @@ cmd_boot_proxy() {
       if [ "$backend" = "script" ]; then
         ui_warn "script 后端不会开机启动内核；仅保持系统代理变量可能在重启后指向未运行的本地端口"
       fi
-      boot_proxy_keep_enable || die_state "开机代理保持开启失败：当前环境不支持写入 $(system_proxy_env_file)" \
-                                      "请检查权限，或执行 clash doctor"
+      enable_boot_proxy_keep
       success "开机代理保持已开启"
       ;;
     off)
@@ -3133,6 +3236,17 @@ cmd_boot_proxy() {
   print_boot_status
 }
 
+enable_boot_proxy_keep() {
+  local rc
+
+  boot_proxy_keep_enable && return 0
+  rc=$?
+  if [ "$rc" -eq 3 ]; then
+    die_state "代理端口启用了认证，无法写入系统代理环境" "新终端自动代理使用 clash shell enable，内核自启使用 clash boot runtime on"
+  fi
+  die_state "开机代理保持开启失败：无法写入 $(system_proxy_env_file)" "请检查权限，或执行 clash doctor"
+}
+
 cmd_boot() {
   prepare
 
@@ -3142,8 +3256,7 @@ cmd_boot() {
         die_state "当前后端不支持开机自动进入代理状态：$(runtime_backend 2>/dev/null || echo unknown)" \
                   "script 后端只能手动启动；可执行 clash boot proxy off 清理开机代理保持"
       fi
-      boot_proxy_keep_enable || die_state "开机代理保持开启失败：当前环境不支持写入 $(system_proxy_env_file)" \
-                                      "请检查权限，或执行 clash doctor"
+      enable_boot_proxy_keep
       if ! service_autostart_enable; then
         boot_proxy_keep_disable >/dev/null 2>&1 || true
         die_state "内核开机自启开启失败" "clash doctor"
@@ -3308,14 +3421,15 @@ cmd_ui_box() {
 
 cmd_ui_help_summary() {
   echo "〽️ 常用命令"
-  printf '  %-18s %s\n' "clashon" "🚀 开启代理"
-  printf '  %-18s %s\n' "clashoff" "⛔ 关闭代理"
+  printf '  %-18s %s\n' "clash on" "🚀 开启代理"
+  printf '  %-18s %s\n' "clash off" "⛔ 关闭代理"
+  printf '  %-18s %s\n' "clash exec" "🌐 进入代理 Shell"
   printf '  %-18s %s\n' "clash select" "💫 选择节点"
   printf '  %-18s %s\n' "clash mode" "🧭 查看或切换路由模式"
-  printf '  %-18s %s\n' "clashtest" "🌐 测试当前节点连通性"
+  printf '  %-18s %s\n' "clash test" "🌐 测试当前节点连通性"
   echo "🕹️  控制台"
-  printf '  %-18s %s\n' "clashui" "🕹️  查看 Web 控制台"
-  printf '  %-18s %s\n' "clashsecret" "🔑 查看或设置 Web 密钥"
+  printf '  %-18s %s\n' "clash ui" "🕹️  查看 Web 控制台"
+  printf '  %-18s %s\n' "clash secret" "🔑 查看或设置 Web 密钥"
   echo "📦 订阅"
   printf '  %-18s %s\n' "clash add" "➕ 添加订阅"
   printf '  %-18s %s\n' "clash add local" "➕ 从 runtime/subscriptions 导入本地订阅"
@@ -3425,7 +3539,7 @@ systemd_unit_stale_runtime_template_warning() {
 }
 
 cmd_logs() {
-  prepare
+  prepare ignore
 
   case "${1:-mihomo}" in
     mihomo)
@@ -4240,7 +4354,7 @@ doctor_controller() {
 }
 
 cmd_doctor() {
-  prepare
+  prepare ignore
   load_system_state
 
   ui_title "📜 系统诊断"
@@ -4334,6 +4448,12 @@ cmd_config_show() {
 }
 
 cmd_config() {
+  if [ "${1:-}" = "path" ]; then
+    detect_install_scope "${CLASH_FOR_LINUX_INSTALL_SCOPE:-auto}"
+    project_settings_file
+    return 0
+  fi
+
   prepare
 
   case "${1:-}" in
@@ -4362,6 +4482,7 @@ cmd_config() {
     "")
       ui_title "🧩 配置编译管理"
       echo "📜 用法："
+      echo "  clash config path"
       echo "  clash config show"
       echo "  clash config explain"
       echo "  clash config regen"
@@ -4742,7 +4863,8 @@ cmd_mixin_runtime() {
   echo "🧩 说明：这是当前内核真正加载的最终配置"
   echo "🔧 配置文件：$file"
   echo
-  cat "$file"
+  "$(yq_bin)" eval 'del(.authentication)' "$file"
+  echo "🔑 代理端口凭据可通过 clash proxy credentials 查看"
   echo
   echo "👉 下一步：clash status"
   echo
@@ -5143,13 +5265,13 @@ doctor_recommendation_lines() {
     mixed_port_bind_recommendation_lines icon
     return 0
   elif ! status_is_running; then
-    echo "💡 clashon"
+    echo "💡 clash on"
     return 0
   fi
 
   if ! proxy_controller_reachable 2>/dev/null; then
     echo "💡 clash logs service"
-    echo "💡 clash off && clashon"
+    echo "💡 clash off && clash on"
     return 0
   fi
 
@@ -5177,10 +5299,10 @@ doctor_recommendation_lines() {
       if [ -n "${mixed_port:-}" ] && [ "$mixed_port" != "null" ]; then
         echo "💡 浏览器/应用手动设置 HTTP 代理：http://127.0.0.1:${mixed_port}"
       fi
-      echo "💡 当前 Shell 可使用 clashon 注入代理变量"
+      echo "💡 终端可执行 clash exec 进入代理 Shell"
       ;;
     mismatch)
-      echo "💡 clashoff && clashon"
+      echo "💡 clash off && clash on"
       ;;
     *)
       echo "💡 clash status"
@@ -5567,9 +5689,14 @@ cmd_tun_off_proxy_on() {
     ui_ok "系统代理已开启，当前使用本地代理接管"
     ui_blank
     return 0
+  else
+    system_proxy_rc=$?
   fi
 
-  system_proxy_rc=$?
+  if [ "$system_proxy_rc" -eq 3 ]; then
+    cmd_on
+    return $?
+  fi
   write_runtime_value "RUNTIME_BOOT_PROXY_KEEP" "false" 2>/dev/null || true
   if [ "$system_proxy_rc" -eq 2 ]; then
     ui_warn "当前环境不支持系统代理持久接管，Tun 已按前序结果处理"
@@ -6451,7 +6578,7 @@ tun_doctor_action_lines() {
       fi
       ;;
     runtime-not-running)
-      echo "👉 请先启动代理：clashon"
+      echo "👉 请先启动代理：clash on"
       ;;
     controller-unreachable)
       echo "👉 请先修复控制器可访问性：clash doctor"
@@ -6555,7 +6682,7 @@ tun_recommendation_lines() {
 
   if [ "$disable_result" != "ok" ]; then
     echo "1. Tun 关闭后仍有残留，建议执行：clash tun off"
-    echo "2. 如仍异常，执行：clashoff && clashon"
+    echo "2. 如仍异常，执行：clash off && clash on"
     return 0
   fi
 
@@ -6793,7 +6920,7 @@ cmd_tun() {
       echo "💡 常用动作："
       echo "  clash tun status"
       echo "  clash tun doctor"
-      echo "  clashtun on"
+      echo "  clash tun on"
       echo
       ui_next "clash tun doctor"
       ui_blank
@@ -7103,7 +7230,7 @@ health_recommendation_lines() {
       if [ "$SUBSCRIPTION_STATE" = "missing" ]; then
         echo "💡 clash add <订阅链接>"
       else
-        echo "💡 clashon"
+        echo "💡 clash on"
       fi
       ;;
     degraded|broken)
@@ -7218,7 +7345,7 @@ cmd_proxy_groups() {
   prepare
 
   if ! status_is_running; then
-    die_state "代理内核未运行" "clashon"
+    die_state "代理内核未运行" "clash on"
   fi
 
   if ! proxy_controller_reachable 2>/dev/null; then
@@ -7251,7 +7378,7 @@ cmd_proxy_current() {
   prepare
 
   if ! status_is_running; then
-    die_state "代理内核未运行" "clashon"
+    die_state "代理内核未运行" "clash on"
   fi
 
   if ! proxy_controller_reachable 2>/dev/null; then
@@ -7293,7 +7420,7 @@ cmd_proxy_nodes() {
   [ -n "${group:-}" ] || die "请使用 clash select 切换节点"
 
   if ! status_is_running; then
-    die_state "代理内核未运行" "clashon"
+    die_state "代理内核未运行" "clash on"
   fi
 
   if ! proxy_controller_reachable 2>/dev/null; then
@@ -7514,7 +7641,7 @@ proxy_select_interactive() {
   prepare
 
   if ! status_is_running; then
-    die_state "代理内核未运行" "clashon"
+    die_state "代理内核未运行" "clash on"
   fi
 
   if ! proxy_controller_reachable 2>/dev/null; then
@@ -7642,7 +7769,7 @@ proxy_select_interactive_guarded() {
   prepare
 
   if ! status_is_running; then
-    die_state "代理内核未运行" "clashon"
+    die_state "代理内核未运行" "clash on"
   fi
 
   if ! proxy_controller_reachable 2>/dev/null; then
@@ -7702,10 +7829,79 @@ proxy_select_interactive_guarded() {
 }
 
 cmd_proxy() {
-  echo "⚠ 当前版本不提供 proxy 子命令"
-  echo "👉 使用 clashon / clashoff 控制代理"
-  echo "👉 使用 clash select 切换节点"
-  return 0
+  local credentials
+
+  case "${1:-}" in
+    credentials)
+      prepare >/dev/null || return $?
+      if [ -s "$(runtime_config_file)" ]; then
+        credentials="$(proxy_config_credentials)" || die_state "运行配置尚未启用代理端口认证" "clash on"
+      else
+        credentials="$(ensure_default_proxy_credentials)" || die "无法读取默认代理端口凭据"
+      fi
+      printf '用户名：%s\n密码：%s\n' "${credentials%%:*}" "${credentials#*:}"
+      ;;
+    env)
+      prepare ignore >/dev/null || return $?
+      proxy_environment_values
+      ;;
+    *)
+      echo "用法：clash proxy credentials"
+      echo "使用 clash on / clash off 控制代理，使用 clash select 切换节点"
+      ;;
+  esac
+}
+
+cmd_exec() {
+  local proxy_settings http_url socks_url bypass
+
+  case "${1:-}" in
+    -h|--help)
+      printf '%s\n' '用法：clash exec [--] [命令 [参数...]]' '省略命令时进入代理 Shell。'
+      return 0
+      ;;
+    --) shift ;;
+  esac
+  if [ "$#" -eq 0 ]; then
+    set -- "${SHELL:-bash}" -i
+  fi
+
+  # Read project settings in a subshell so the command only inherits the proxy values.
+  proxy_settings="$(
+    prepare ignore >/dev/null || exit $?
+    status_is_running || die_state "代理内核未运行" "clash on"
+    proxy_environment_values || die_state "无法读取代理端口设置" "clash doctor"
+  )" || return $?
+  IFS=$'\t' read -r http_url socks_url bypass <<< "$proxy_settings"
+
+  export http_proxy="$http_url" https_proxy="$http_url"
+  export HTTP_PROXY="$http_url" HTTPS_PROXY="$http_url"
+  export all_proxy="$socks_url" ALL_PROXY="$socks_url"
+  export no_proxy="$bypass" NO_PROXY="$bypass"
+  exec -- "$@"
+}
+
+cmd_shell() {
+  case "${1:-}" in
+    enable|disable)
+      [ "$#" -eq 1 ] || die_usage "Shell 集成参数不合法" "clash shell enable|disable"
+      [ -z "${SUDO_USER:-}" ] || die "请用需要配置 Shell 的用户直接执行 clash shell $1"
+      detect_install_scope "${CLASH_FOR_LINUX_INSTALL_SCOPE:-auto}"
+      ;;
+    -h|--help|"")
+      printf '%s\n' '用法：clash shell enable|disable' '为当前用户启用或关闭 Bash / Zsh 自动代理。'
+      return 0
+      ;;
+    *) die_usage "未知的 Shell 集成参数：$1" "clash shell enable|disable" ;;
+  esac
+
+  if [ "$1" = "enable" ]; then
+    configure_shell_proxy_hooks enable || return $?
+    ui_ok "已启用自动代理，请新开一个终端后执行 clash on"
+  else
+    configure_shell_proxy_hooks remove || return $?
+    ui_ok "已关闭新终端的自动代理集成"
+  fi
 }
 
 proxy_env_detected() {
@@ -7729,7 +7925,7 @@ warn_if_no_proxy_env() {
   proxy_env_detected && return 0
 
   ui_warn "当前未检测到代理环境"
-  ui_next "建议先执行 clashon"
+  ui_next "建议先执行 clash on"
   ui_info "否则可能下载缓慢或失败"
 }
 
@@ -7824,12 +8020,12 @@ cmd_start_direct() {
 }
 
 cmd_run_direct() {
-  prepare
+  prepare ignore
   run_runtime_foreground
 }
 
 cmd_stop_direct() {
-  prepare
+  prepare ignore
   stop_runtime
 }
 
@@ -7962,7 +8158,7 @@ cmd_proxy_groups() {
   prepare
 
   if ! status_is_running; then
-    die_state "代理内核未运行" "clashon"
+    die_state "代理内核未运行" "clash on"
   fi
 
   if ! proxy_controller_reachable 2>/dev/null; then
@@ -7994,7 +8190,7 @@ cmd_proxy_current() {
   prepare
 
   if ! status_is_running; then
-    die_state "代理内核未运行" "clashon"
+    die_state "代理内核未运行" "clash on"
   fi
 
   if ! proxy_controller_reachable 2>/dev/null; then
@@ -8034,7 +8230,7 @@ cmd_proxy_nodes() {
   [ -n "${group:-}" ] || die "请使用 clash select 切换节点"
 
   if ! status_is_running; then
-    die_state "代理内核未运行" "clashon"
+    die_state "代理内核未运行" "clash on"
   fi
 
   if ! proxy_controller_reachable 2>/dev/null; then
@@ -8122,7 +8318,7 @@ proxy_select_interactive_guarded() {
   prepare
 
   if ! status_is_running; then
-    die_state "代理内核未运行" "clashon"
+    die_state "代理内核未运行" "clash on"
   fi
 
   if ! proxy_controller_reachable 2>/dev/null; then
@@ -8206,7 +8402,7 @@ proxy_select_direct() {
   prepare
 
   if ! status_is_running; then
-    die_state "代理内核未运行" "clashon"
+    die_state "代理内核未运行" "clash on"
   fi
 
   if ! proxy_controller_reachable 2>/dev/null; then
@@ -8230,6 +8426,9 @@ case "$cmd" in
   test)           cmd_test "$@" ;;
   on)             cmd_on "$@" ;;
   off)            cmd_off "$@" ;;
+  restart)        cmd_restart "$@" ;;
+  exec)           cmd_exec "$@" ;;
+  shell)          cmd_shell "$@" ;;
   status)         cmd_status "$@" ;;
   status-next)    cmd_status_next "$@" ;;
   boot)           cmd_boot "$@" ;;
@@ -8250,6 +8449,12 @@ case "$cmd" in
   upgrade)        cmd_upgrade "$@" ;;
   update)         cmd_update "$@" ;;
   completion)     cmd_completion "$@" ;;
+  shell-init)
+    detect_install_scope "${CLASH_FOR_LINUX_INSTALL_SCOPE:-auto}"
+    shell_file="$(profile_entry_file)"
+    [ -r "$shell_file" ] || die "未找到 Shell 集成脚本：$shell_file"
+    printf '%s\n' "$shell_file"
+    ;;
   run-direct)     cmd_run_direct "$@" ;;
   start-direct)   cmd_start_direct "$@" ;;
   stop-direct)    cmd_stop_direct "$@" ;;

@@ -83,10 +83,11 @@ if ! grep -Fq "离线模式禁止下载" "$blocked_output"; then
 fi
 echo "ok - offline mode blocks remote fallback before curl"
 
-parse_install_options user --offline
+parse_install_options user --offline --shell-proxy
 if [ "$INSTALL_REQUESTED_SCOPE" != "user" ] \
-  || [ "$INSTALL_OFFLINE_REQUESTED" != "true" ]; then
-  echo "not ok - install option parser lost scope or offline flag" >&2
+  || [ "$INSTALL_OFFLINE_REQUESTED" != "true" ] \
+  || [ "$INSTALL_SHELL_PROXY_REQUESTED" != "true" ]; then
+  echo "not ok - install option parser lost scope, offline flag, or shell proxy flag" >&2
   exit 1
 fi
 echo "ok - install options accept scope and --offline together"

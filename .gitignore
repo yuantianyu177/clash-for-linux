@@ -7,6 +7,7 @@
 
 # Runtime
 runtime/
+/dist/
 
 # Optional offline assets
 resources/bin/mihomo/

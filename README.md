@@ -36,9 +36,35 @@
 - 需要稳定访问 GitHub、Go / Node / Docker 生态的开发者
 - 不希望手动维护 Clash 运行状态的用户
 
-# 🚀 一键安装（推荐）
+# 🚀 安装
 
-在终端中执行以下命令即可完成安装：
+### 从 GitHub Releases 安装（推荐）
+
+从 [Releases 页面](https://github.com/yuantianyu177/clash-for-linux/releases) 下载与 `uname -m` 对应的安装包。
+
+| `uname -m` | 发布包 |
+| --- | --- |
+| `x86_64` | `clash-for-linux-amd64.tar.gz` |
+| `aarch64` | `clash-for-linux-arm64.tar.gz` |
+| `armv7l` | `clash-for-linux-armv7.tar.gz` |
+
+每个发布包包含安装脚本、Mihomo、yq、subconverter、GEO 数据和 Dashboard。下载后可以离线安装，无需克隆仓库。请将压缩包解到要长期保留的目录，例如 `~/opt`。以 `amd64` 普通用户安装为例：
+
+```bash
+release=https://github.com/yuantianyu177/clash-for-linux/releases/latest/download
+asset=clash-for-linux-amd64.tar.gz
+curl -fLO "$release/$asset" &&
+curl -fLO "$release/SHA256SUMS" &&
+sha256sum --ignore-missing -c SHA256SUMS &&
+mkdir -p "$HOME/opt" &&
+tar -xzf "$asset" -C "$HOME/opt" &&
+cd "$HOME/opt/clash-for-linux" &&
+bash install.sh user --offline
+```
+
+系统级安装可执行 `sudo bash install.sh system --offline`。安装后可运行 `clash --help`。远程订阅可在安装完成后通过 `clash add <订阅链接>` 设置。
+
+### 从源码安装
 
 ```
 git clone --branch master --depth 1 https://ghfast.top/https://github.com/wnlen/clash-for-linux.git
@@ -50,27 +76,72 @@ bash install.sh
 - 可通过 `.env` 文件或脚本参数自定义安装选项。
 - 在 WSL 环境中，不支持放在 Windows 挂载目录**/mnt/c/**下，请安装到 Linux 原生目录。
 
+### 安装目录
+
+| 安装方式 | 前缀 |
+| --- | --- |
+| 普通用户（`bash install.sh user`） | `~/.local` |
+| 系统级（`sudo bash install.sh system`） | `/usr/local` |
+| OpenWrt 系统级 | `/usr` |
+
+命令安装在前缀下的 `bin/`，内部脚本放在 `lib/clash-for-linux/`，Shell 集成和补全放在 `share/clash-for-linux/`。项目没有需要安装的头文件。配置、订阅、内核和日志继续通过项目目录下的 `.env`、`config/` 和 `runtime/` 管理。
+
+默认安装和更新无需修改 `.bashrc`、`.zshrc` 或 `.profile`。命令目录已经在 `PATH` 中时，直接执行 `clash --help`。若用户级命令目录未在 `PATH` 中，可用 `~/.local/bin/clash --help`，或执行 `export PATH="$HOME/.local/bin:$PATH"` 让当前终端识别所有命令。
+
+安装后用 `clash <子命令> [参数]` 管理代理：
+
+```bash
+clash on
+clash status
+clash off
+```
+
+### 当前终端和新终端自动使用代理
+
+安装时可执行 `bash install.sh user --shell-proxy`。已经安装的用户可执行一次 `clash shell enable`。系统级安装的用户以自己的身份执行 `clash shell enable`。这会为当前用户的 Bash 和 Zsh 启动文件添加受管理的集成段。
+
+启用后新开一个终端，执行 `clash on`。该终端会立即使用代理，之后新开的 Bash 和 Zsh 终端也会自动设置代理变量。执行 `clash off` 会停止代理、清除当前终端的代理变量，并阻止新终端恢复代理。已经打开的其他终端可重新打开来同步状态。
+
+`clash shell disable` 会移除启动文件中的集成段。仅需给一条命令临时设置代理时，开启代理后可以用 `clash exec`。
+
+```bash
+clash on
+clash exec curl https://example.com
+clash exec
+```
+
+### 代理端口认证
+
+HTTP 和 SOCKS 共用的代理端口默认启用认证。安装时会为用户名 `clash` 随机生成一个密码并保存在 `runtime/proxy-auth`。运行配置已有可用凭据时沿用它们，主代理端口不允许跳过认证。
+
+终端自动代理和 `clash exec` 会使用运行配置中的凭据。浏览器或其他客户端需要手动填入时，可以执行 `clash proxy credentials` 查看用户名和密码。代理凭据不会写入 `/etc/environment`。Web 面板仍使用自己的控制器密钥。
+
+旧版安装升级后，执行 `clash on` 会给旧配置补上认证，并在需要时重启内核。
+
 ------
 
 ## ⌨️ 命令一览
 
 ```bash
 〽️ 常用命令
-  clashon           🚀 开启代理
-  clashoff          ⛔ 关闭代理
+  clash on          🚀 开启代理
+  clash off         ⛔ 关闭代理
+  clash restart     🔄 重启代理并应用已保存的设置
+  clash exec        🌐 进入代理 Shell，也可在后面接命令
   clash select      💫 选择节点
   clash mode        🧭 查看或切换路由模式
-  clashtest         🌐 测试当前节点访问 Google / YouTube
+  clash test        🌐 测试当前节点访问 Google / YouTube
 🕹️  控制台
-  clashui           🕹️  查看 Web 控制台
+  clash ui          🕹️  查看 Web 控制台
 📦 订阅
   clash add          ➕ 添加订阅
   clash add local    ➕ 从 runtime/subscriptions 导入本地订阅
   clash use          💱 切换订阅
   clash ls           📜 查看订阅列表
 🔐 密钥管理
-  clash secret       🔑 查看密钥
-  clash secret 123   🔐 设置密钥
+  clash proxy credentials   🔑 查看代理端口用户名和密码
+  clash secret              🔑 查看 Web 面板密钥
+  clash secret 123          🔐 设置 Web 面板密钥
 📌 高级
   clash lan          🏠 局域网代理管理
   clash ipv6         🌐 IPv6 / IPv6-only 节点管理
@@ -101,13 +172,12 @@ clash mode rule
 clash mode direct
 
 clash test
-clashtest
-clashtest "节点选择"
+clash test "节点选择"
 ```
 
 - `clash mode` 查看当前的 Clash 路由模式，支持切换 `rule`、`global`、`direct`。
 - `global` 模式使用 `GLOBAL` 策略组当前选择的策略组或节点；如需调整可执行 `clash select`。
-- `clash test` 与 `clashtest` 等价，默认测试当前路由模式对应的策略组当前选择能否访问 Google 和 YouTube，并显示延迟。
+- `clash test` 默认测试当前路由模式对应的策略组当前选择能否访问 Google 和 YouTube，并显示延迟。
 - 连通性测试不会切换节点；任一目标不可访问时命令返回非零状态，便于脚本判断。
 
 ------
@@ -115,7 +185,7 @@ clashtest "节点选择"
 ## 🌐 Web 控制台
 
 ```bash
-$ clashui
+$ clash ui
 ╔═══════════════════════════════════════════════╗
 ║                🐱 Web 控制台                  ║
 ║═══════════════════════════════════════════════║
@@ -129,15 +199,15 @@ $ clashui
 ║                                               ║
 ╚═══════════════════════════════════════════════╝
 
-$ clashsecret mysecret
+$ clash secret mysecret
 🐱 密钥更新成功，已重启生效
 
-$ clashsecret
+$ clash secret
 🐱 当前密钥：mysecret
 ```
 
 - 可通过浏览器打开 `Web` 控制台进行可视化操作，例如切换节点、查看日志等。
-- `clash secret` 与 `clashsecret` 都支持无参数查看、有参数直接设置。
+- `clash secret` 无参数时查看密钥，带参数时直接设置密钥。
 - 默认使用 [zashboard](https://github.com/Zephyruso/zashboard) 作为控制台前端，如需更换可自行配置。
 - 控制台中的“浏览器出口 IP”由访问面板的浏览器发起查询，可能与远端 Mihomo 的代理出口不同；远端出口请在服务器上通过本地代理端口查询。
 - 运行配置会把 `external-ui` 指向本地 Dashboard 目录，并把 `external-ui-url` 指向 zashboard 的 `dist.zip` 下载地址；面板内 `/upgrade/ui` 会使用该地址更新前端。
@@ -147,7 +217,7 @@ $ clashsecret
 
 ## 🏠 局域网代理
 
-项目默认开启局域网代理：运行配置会写入 `allow-lan: true`，并把 `external-controller` 绑定到 `0.0.0.0`，避免订阅文件里的 `allow-lan: false` 覆盖项目默认值。
+新安装默认只接受本机的代理和面板连接。需要局域网代理时，可在配置中设置 `CLASH_ALLOW_LAN=true`，也可以使用 `clash lan on`。
 
 ```bash
 clash lan status
@@ -155,7 +225,7 @@ clash lan on
 clash lan off
 ```
 
-开启后，同一局域网设备可把 HTTP / SOCKS 代理地址设置为 `http://<本机局域网IP>:<mixed-port>`，端口默认是 `7890`；如访问不了，请检查系统防火墙是否放行该端口。
+开启后，同一局域网设备可填写本机局域网 IP 和 `mixed-port`，端口默认是 `7890`。用 `clash proxy credentials` 查看客户端需要填写的用户名和密码。连接失败时可检查系统防火墙是否放行该端口。
 
 ------
 
@@ -181,11 +251,11 @@ clash ipv6 auto
 - `auto`：保留订阅原有的 IPv6 设置；订阅未配置时继续使用兼容默认值。
 - 使用 IPv6-only 节点前，宿主机仍需具备可用的 IPv6 默认路由。HY2 使用 UDP / QUIC，网络或防火墙也必须允许相应 UDP 流量。
 
-也可以在 `.env` 中设置 `CLASH_IPV6=true`、`false` 或 `auto`，然后执行 `clash config regen`。
+也可以在 `config.conf` 中设置 `CLASH_IPV6=true`、`false` 或 `auto`，然后执行 `clash restart`。
 
 ------
 
-OpenWrt 下 root/system 安装会把 `clash`、`clashon`、`clashoff` 等命令入口写入 `/usr/bin`，运行状态、日志和内核二进制仍保存在项目目录的 `runtime/` 下。仅脚本模式不会注册开机自启，设备重启后需要重新执行 `clashon`。
+OpenWrt 下 root/system 安装会把 `clash` 写入 `/usr/bin`，运行状态、日志和内核二进制仍保存在项目目录的 `runtime/` 下。仅脚本模式不会注册开机自启，设备重启后需要重新执行 `clash on`。
 ## 🧰 常用管理命令
 
 ### 多订阅管理
@@ -195,7 +265,6 @@ clash add <订阅链接> <名称>
 clash use
 clash ls
 clash sub update
-clashsub update                 # 兼容旧版命令
 clash sub
 clash sub list
 clash sub enable <名称>
@@ -204,7 +273,7 @@ clash sub rename <旧名称> <新名称>
 clash sub remove <名称>
 ```
 
-WSL / 普通用户如果无权写入 `/etc/environment`，`clashon` 会自动降级：运行时照常启动，当前 Shell 代理变量生效；系统代理持久接管和开机代理保持不可用。
+WSL 或普通用户无权写入 `/etc/environment` 时，可用 `clash on` 启动代理，再通过 `clash exec` 运行需要代理的命令。
 
 ### 本地配置导入
 
@@ -244,7 +313,7 @@ clash boot proxy on|off|status
 ```
 
 - `boot runtime`：只管理内核开机自启（systemd / systemd-user 可用，script 后端为 `unsupported`）。
-- `boot proxy`：只管理 `/etc/environment` 中的代理持久块（决定开机后是否自动保持代理变量）。
+- `boot proxy`：管理旧版无认证代理的系统环境变量。代理端口启用认证时，新终端自动代理使用 `clash shell enable`，内核开机自启使用 `clash boot runtime on`。
 - `boot`：整体接管开关，等价于同时编排 runtime + proxy 两层状态。
 
 ------
@@ -272,12 +341,12 @@ opkg install bash curl tar gzip coreutils-readlink unzip
 
 ```bash
 bash install.sh
-clashon
+clash on
 clash status
-clashoff
+clash off
 ```
 
-OpenWrt 下 root/system 安装会把 `clash`、`clashon`、`clashoff` 等命令入口写入 `/usr/bin`，运行状态、日志和内核二进制仍保存在项目目录的 `runtime/` 下。仅脚本模式不会注册开机自启，设备重启后需要重新执行 `clashon`。
+OpenWrt 下 root/system 安装会把 `clash` 写入 `/usr/bin`，运行状态、日志和内核二进制仍保存在项目目录的 `runtime/` 下。仅脚本模式不会注册开机自启，设备重启后需要重新执行 `clash on`。
 
 ## 🏗️ 架构设计架构简述
 
@@ -288,12 +357,12 @@ OpenWrt 下 root/system 安装会把 `clash`、`clashon`、`clashoff` 等命令�
 用户入口层。
 
 - `clash`
-- `clashon`
-- `clashoff`
-- `status`
-- `doctor`
-- `ui`
-- `select`
+- `clash on`
+- `clash off`
+- `clash status`
+- `clash doctor`
+- `clash ui`
+- `clash select`
 
 Control 层负责把常用动作收口成可理解的命令和反馈。
 
@@ -329,14 +398,31 @@ Control 层负责把常用动作收口成可理解的命令和反馈。
 
 ## 配置说明
 
-### `.env`
+### XDG 配置
 
-`.env` 用于覆盖安装和运行参数。常用项包括：
+普通用户的默认配置是 `~/.config/clash-for-linux/config.conf`。设置绝对路径 `XDG_CONFIG_HOME` 后，使用该目录下的 `clash-for-linux/config.conf`。系统配置从 `XDG_CONFIG_DIRS` 读取，默认位于 `/etc/xdg/clash-for-linux/config.conf`。可用 `clash config path` 查看当前安装的配置文件路径。
 
-```bash
+用文本编辑器修改并保存配置，再执行 `clash restart`。程序先校验修改后的设置和生成的运行配置，再重启代理。代理已经关闭时，直接执行 `clash on` 即可应用保存的设置。订阅缓存可用时，重建配置会直接使用它。
+
+安装时创建带注释的配置文件，并在首次升级时带入旧 `.env` 中已有的常用设置。已有配置文件会被保留。常用设置按进程环境变量、用户配置、系统配置、旧 `.env` 的顺序取值。系统服务使用系统配置。
+
+```ini
 KERNEL_TYPE=mihomo
 MIXED_PORT=7890
-EXTERNAL_CONTROLLER=0.0.0.0:9090
+EXTERNAL_CONTROLLER=127.0.0.1:9090
+CLASH_DNS_PORT=1053
+CLASH_ALLOW_LAN=false
+CLASH_IPV6=auto
+CLASH_GH_PROXY_ENABLED=true
+CLASH_PREDOWNLOAD_GEO=true
+CLASH_SHELL_AUTO_RESTORE_PROXY=true
+```
+
+`clash config kernel`、`clash lan on/off` 和 `clash ipv6 on/off/auto` 也会写入同一份配置。订阅和密钥由对应的订阅及凭据文件管理。
+
+### 高级和旧版 `.env` 配置
+
+```bash
 CLASH_CONTROLLER_SECRET=your-secret
 CLASH_SUBSCRIPTION_URL=https://example.com/sub
 MIHOMO_VERSION=v1.19.23
@@ -346,16 +432,12 @@ SUBCONVERTER_VERSION=v0.9.9
 MIHOMO_DOWNLOAD_BASE=https://github.com/MetaCubeX/mihomo/releases/download
 CLASH_DOWNLOAD_BASE=https://github.com/WindSpiritSR/clash/releases/download
 CLASH_BUNDLED_ASSET_ENABLED=true
-CLASH_GH_PROXY_ENABLED=true
 CLASH_OFFLINE=false
-CLASH_SHELL_AUTO_RESTORE_PROXY=true
-CLASH_PREDOWNLOAD_GEO=true
-CLASH_IPV6=auto
 ```
 
 按需设置即可，不需要每项都写。
 
-- `CLASH_SHELL_AUTO_RESTORE_PROXY`：控制登录 Shell 是否自动恢复上次 `clashon` 写入的代理变量。默认 `true` 保持兼容；如果不希望 SSH 远程登录后自动带上 `http_proxy` / `https_proxy`，设为 `false`，之后仍可手动执行 `clashon`。
+- `CLASH_SHELL_AUTO_RESTORE_PROXY`：控制启用 Shell 集成后新终端是否恢复代理变量，默认为 `true`。
 - `CLASH_PREDOWNLOAD_GEO`：控制安装期是否预下载 GEO 数据。默认 `true`，会提前下载 `Country.mmdb`、`geoip.metadb`、`GeoIP.dat`、`GeoSite.dat` 等规则分流常用资源；临时部署、只想先跑起来时可设为 `false` 跳过安装期预下载。注意：当最终运行配置实际使用 `GEOIP` 规则时，启动前仍会按需准备 `Country.mmdb`，否则 Mihomo 无法可靠加载该配置。
 - `CLASH_IPV6`：可设为 `true`、`false` 或 `auto`。`true` 同时启用内核 IPv6 与 DNS AAAA，适用于 IPv6-only 节点；`auto` 保留订阅中的 IPv6 设置。
 - `CLASH_SUBSCRIPTION_UA`：覆盖拉取订阅时的 User-Agent。默认使用 `clash-verge/v2.4.0`，以便订阅服务返回 Mihomo 支持的 Hysteria2、AnyTLS 等现代协议节点；如果服务商有专用 UA 要求，可在此显式设置。
@@ -491,6 +573,16 @@ clash upgrade clash
 
 `update` 用于更新项目代码与运行依赖。`upgrade` 用于升级当前或指定代理内核。
 
+### 发布包升级
+
+先用 `clash off` 停止旧版本，再将新版发布包解压到新的持久目录。将旧目录中的 `.env`、自定义 `config/` 文件以及 `runtime/subscriptions.yaml`、`runtime/subscriptions/`、`runtime/mixin.yaml` 中存在的文件复制到新目录的对应位置。按原安装范围重新执行 `install.sh`。已有远程订阅时省略 `--offline`，让安装脚本联网重新生成运行配置。
+
+### 维护者发布流程
+
+GitHub Actions 在 PR 和 `main`、`master` 分支推送时运行语法和回归检查。向项目仓库推送新的 `vX.Y.Z` 标签会构建并验证三个架构的安装包，随后发布 GitHub Release 和 `SHA256SUMS`。也可以在 Actions 手动运行 **CI and Release** 预览构建产物。手动运行的压缩包可从该次运行的 Artifacts 下载。
+
+本地运行 `bash scripts/package-release.sh amd64` 会打包当前 Git 提交，并使用与安装器相同的默认 GitHub 镜像策略。GitHub Actions 的发布构建从上游 GitHub 直接获取依赖。
+
 ------
 
 ## 🧩 Mixin 配置
@@ -541,8 +633,8 @@ clash mixin edit
 多跳节点会写入 `runtime/mixin.yaml`（兼容读取 `config/mixin.yaml`），通过 Mihomo/Clash 的 `relay` 策略组串联已有订阅节点。节点名称必须与订阅生成的节点名完全一致，可先通过 Web 控制台确认：
 
 ```bash
-clashon
-clashui
+clash on
+clash ui
 ```
 
 按域名小范围测试：
@@ -551,8 +643,6 @@ clashui
 clash relay add 多跳-示例 节点A 节点B --domain example.com
 clash relay list
 ```
-
-也可以使用快捷入口：`clashrelay list`。
 
 全局接管：
 
@@ -599,7 +689,7 @@ Tun 判断不会简单把 `root` 等同于拥有 `CAP_NET_ADMIN`，也不会把 
 bash uninstall.sh
 ```
 
-默认执行完整卸载：停止 mihomo/subconverter，关闭系统代理持久接管，删除 systemd/脚本入口、`clash`、命令补全、shell alias、shell proxy 持久状态、controller secret 和运行目录。完整卸载完成后，脚本会提示其他卸载方式。
+默认执行完整卸载：停止 mihomo/subconverter，关闭系统代理持久接管，删除 systemd 服务、已安装的命令和内部脚本、Shell 集成、代理持久状态、controller secret 和运行目录。完整卸载完成后，脚本会提示其他卸载方式。
 
 `--purge-runtime` 保留为兼容别名；默认卸载已经会清理运行目录。
 

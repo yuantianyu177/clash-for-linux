@@ -188,7 +188,7 @@ if [ "$include_geo" = "true" ]; then
   done
 fi
 
-source_commit="$(git -C "$PROJECT_DIR" rev-parse --verify HEAD 2>/dev/null || echo unknown)"
+source_commit="${CLASH_ASSET_SOURCE_COMMIT:-$(git -C "$PROJECT_DIR" rev-parse --verify HEAD 2>/dev/null || echo unknown)}"
 cat > "$RESOURCE_DIR/asset-manifest.env" <<EOF
 BUNDLE_FORMAT="1"
 BUNDLE_ARCH="$target_arch"

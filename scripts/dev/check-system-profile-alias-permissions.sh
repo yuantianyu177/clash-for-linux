@@ -20,14 +20,14 @@ export CLASH_ALIAS_FIXTURE_LOADED="true"
 EOF
 
 INSTALL_SCOPE="system"
-cleanup_legacy_shell_entries() { :; }
 profile_entry_file() { echo "$FIXTURE_PROFILE_FILE"; }
 alias_source_file() { echo "$FIXTURE_ALIAS_FILE"; }
 bash_completion_entry_file() { echo "$tmp_dir/completion.bash"; }
 zsh_completion_entry_file() { echo "$tmp_dir/completion.zsh"; }
 command_install_dir() { echo "$tmp_dir/bin"; }
 user_home_dir() { echo "$tmp_dir/home"; }
-install_rc_source_block() { :; }
+install_clashctl_completion() { :; }
+remove_legacy_shell_files() { :; }
 install_alias_command_wrappers() { :; }
 
 install_shell_alias_entry

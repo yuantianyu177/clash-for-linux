@@ -247,7 +247,7 @@ install_next_step_text() {
       ;;
     verifying)
       if install_has_subscription; then
-        echo "clashon"
+        echo "clash on"
       else
         echo "clash add <订阅链接>"
       fi
@@ -358,10 +358,6 @@ normalize_env_compat() {
   fi
 
 
-  # 旧默认值迁移：公网默认监听
-  if [ "${EXTERNAL_CONTROLLER:-}" = "127.0.0.1:9090" ]; then
-    EXTERNAL_CONTROLLER="0.0.0.0:9090"
-  fi
   # 已废弃：active-only 主链不再消费该字段
   unset BUILD_MIN_SUCCESS_SOURCES 2>/dev/null || true
 
@@ -380,10 +376,6 @@ migrate_env_legacy_compat_fields() {
   awk '
     $0 ~ /^[[:space:]]*(export[[:space:]]+)?BUILD_MIN_SUCCESS_SOURCES=/ { next }
     $0 ~ /^[[:space:]]*(export[[:space:]]+)?CLASH_SUBSCRIPTION_FORMAT=/ { next }
-    $0 ~ /^[[:space:]]*(export[[:space:]]+)?EXTERNAL_CONTROLLER="?127\.0\.0\.1:9090"?$/ {
-      print "export EXTERNAL_CONTROLLER=\"0.0.0.0:9090\""
-      next
-    }
     { print }
   ' "$file" > "$tmp" || {
     rm -f "$tmp" 2>/dev/null || true
@@ -970,10 +962,9 @@ curl_env_points_to_local_proxy() {
     "${all_proxy:-}" "${ALL_PROXY:-}"; do
     [ -n "${value:-}" ] || continue
 
-    case "$value" in
-      http://127.0.0.1:*|https://127.0.0.1:*|socks5://127.0.0.1:*|socks5h://127.0.0.1:* \
-      |http://localhost:*|https://localhost:*|socks5://localhost:*|socks5h://localhost:* \
-      |http://[::1]:*|https://[::1]:*|socks5://[::1]:*|socks5h://[::1]:*)
+    value="${value#*://}"
+    case "${value##*@}" in
+      127.0.0.1:*|localhost:*|\[::1\]:*)
         return 0
         ;;
     esac
@@ -1285,6 +1276,7 @@ parse_install_options() {
 
   INSTALL_REQUESTED_SCOPE="auto"
   INSTALL_OFFLINE_REQUESTED="false"
+  INSTALL_SHELL_PROXY_REQUESTED="false"
   INSTALL_SHOW_HELP="false"
 
   for arg in "$@"; do
@@ -1292,19 +1284,22 @@ parse_install_options() {
       system|user|auto)
         if [ "$INSTALL_REQUESTED_SCOPE" != "auto" ] && [ "$INSTALL_REQUESTED_SCOPE" != "$arg" ]; then
           die_usage "安装范围不能同时指定为 $INSTALL_REQUESTED_SCOPE 和 $arg" \
-                    "用法：bash install.sh [system|user|auto] [--offline]"
+                    "用法：bash install.sh [system|user|auto] [--offline] [--shell-proxy]"
         fi
         INSTALL_REQUESTED_SCOPE="$arg"
         ;;
       --offline)
         INSTALL_OFFLINE_REQUESTED="true"
         ;;
+      --shell-proxy)
+        INSTALL_SHELL_PROXY_REQUESTED="true"
+        ;;
       -h|--help)
         INSTALL_SHOW_HELP="true"
         ;;
       *)
         die_usage "未知安装参数：$arg" \
-                  "用法：bash install.sh [system|user|auto] [--offline]"
+                  "用法：bash install.sh [system|user|auto] [--offline] [--shell-proxy]"
         ;;
     esac
   done
@@ -1313,10 +1308,11 @@ parse_install_options() {
 print_install_usage() {
   cat <<'EOF'
 用法：
-  bash install.sh [system|user|auto] [--offline]
+  bash install.sh [system|user|auto] [--offline] [--shell-proxy]
 
 选项：
   --offline  严格离线安装；缺少本地资源时直接失败，不回退联网下载
+  --shell-proxy  为当前用户启用 Bash / Zsh 自动代理
 EOF
 }
 
@@ -2595,7 +2591,11 @@ write_runtime_kernel_type() {
   local kernel
   kernel="$(normalize_kernel_type "$1")"
 
-  write_env_value "KERNEL_TYPE" "$kernel"
+  if [ -n "${PROJECT_SETTINGS_FILE:-}" ]; then
+    write_project_setting KERNEL_TYPE "$kernel" || return 1
+  else
+    write_env_value "KERNEL_TYPE" "$kernel"
+  fi
   write_runtime_value "KERNEL_TYPE" "$kernel"
   write_runtime_value "KERNEL_TYPE_INSTALLED" "$kernel"
 }
@@ -2659,47 +2659,135 @@ runtime_backend() {
   echo "script"
 }
 
-shell_profile_file() {
-  local home_dir
-
+clash_install_prefix() {
   if [ "$INSTALL_SCOPE" = "system" ]; then
-    echo "/etc/profile.d/clash-for-linux.sh"
-    return 0
+    if is_openwrt; then
+      echo "/usr"
+    else
+      echo "/usr/local"
+    fi
+  else
+    echo "$(user_home_dir)/.local"
   fi
-
-  home_dir="$(user_home_dir)"
-  echo "$home_dir/.bashrc"
 }
 
-alias_source_file() {
-  echo "$PROJECT_DIR/scripts/core/alias.sh"
+command_install_dir() {
+  echo "$(clash_install_prefix)/bin"
+}
+
+clash_library_dir() {
+  echo "$(clash_install_prefix)/lib/clash-for-linux"
 }
 
 completion_dir() {
-  local home_dir
+  echo "$(clash_install_prefix)/share/clash-for-linux"
+}
 
-  if [ "$INSTALL_SCOPE" = "system" ]; then
-    echo "/etc/profile.d"
-  else
-    home_dir="$(user_home_dir)"
-    echo "$home_dir/.config/clash-for-linux"
+profile_entry_file() {
+  echo "$(completion_dir)/profile.sh"
+}
+
+shell_proxy_bash_login_file() {
+  local home_dir="$1" startup_file
+
+  for startup_file in .bash_profile .bash_login .profile; do
+    if [ -e "$home_dir/$startup_file" ] || [ -L "$home_dir/$startup_file" ]; then
+      printf '%s\n' "$home_dir/$startup_file"
+      return 0
+    fi
+  done
+  printf '%s\n' "$home_dir/.bash_profile"
+}
+
+rewrite_shell_proxy_hook() {
+  local mode="$1" startup_file="$2" profile_file="$3" target temp_file
+  local begin='# >>> clash-for-linux shell proxy >>>'
+  local end='# <<< clash-for-linux shell proxy <<<'
+  local created='# This startup file was created by clash-for-linux.'
+  local managed_file="false"
+
+  if [ "$mode" = "remove" ] && ! grep -Fqx "$begin" "$startup_file" 2>/dev/null; then
+    return 0
   fi
+
+  mkdir -p "$(dirname "$startup_file")" || return 1
+  target="$(readlink -f "$startup_file")" || return 1
+  [ ! -e "$target" ] || [ -f "$target" ] || return 1
+  if [ ! -e "$target" ] || grep -Fqx "$created" "$target"; then
+    managed_file="true"
+  fi
+  temp_file="$(mktemp "$target.clash.XXXXXX")" || return 1
+
+  if (
+    if [ -f "$target" ]; then
+      cp -p "$target" "$temp_file" || exit 1
+      awk -v begin="$begin" -v end="$end" '
+        $0 == begin { skip=1; next }
+        $0 == end { skip=0; next }
+        !skip { print }
+        END { if (skip) exit 1 }
+      ' "$target" > "$temp_file" || exit 1
+    fi
+    if [ "$mode" = "enable" ]; then
+      {
+        printf '%s\n' "$begin"
+        if [ "$managed_file" = "true" ]; then
+          printf '%s\n' "$created"
+        fi
+        printf '%s\n' 'case "$-" in' '  *i*)'
+        printf '    if [ -n "${BASH_VERSION:-}${ZSH_VERSION:-}" ] && [ -r %q ]; then . %q; fi\n' \
+          "$profile_file" "$profile_file"
+        printf '%s\n' '    ;;' 'esac' "$end"
+      } >> "$temp_file" || exit 1
+    fi
+    if [ "$mode" = "remove" ] && [ "$managed_file" = "true" ] && [ ! -s "$temp_file" ]; then
+      rm -f "$target" "$temp_file"
+    elif cmp -s "$temp_file" "$target"; then
+      rm -f "$temp_file"
+    else
+      mv -f "$temp_file" "$target"
+    fi
+  ); then
+    return 0
+  fi
+
+  rm -f "$temp_file"
+  return 1
+}
+
+configure_shell_proxy_hooks() {
+  local mode="$1" home_dir profile_file startup_file
+  local -a startup_files
+
+  home_dir="$(user_home_dir)" || return 1
+  profile_file="$(profile_entry_file)"
+  startup_files=("$home_dir/.bashrc" "${ZDOTDIR:-$home_dir}/.zshrc")
+
+  if [ "$mode" = "enable" ]; then
+    [ -r "$profile_file" ] || die "找不到已安装的 Shell 集成：$profile_file"
+    startup_files+=("$(shell_proxy_bash_login_file "$home_dir")")
+  else
+    startup_files+=("$home_dir/.bash_profile" "$home_dir/.bash_login" "$home_dir/.profile" "$home_dir/.zshrc")
+  fi
+
+  for startup_file in "${startup_files[@]}"; do
+    if ! rewrite_shell_proxy_hook "$mode" "$startup_file" "$profile_file"; then
+      error "无法配置 Shell 启动文件：$startup_file"
+      return 1
+    fi
+  done
+}
+
+alias_source_file() {
+  echo "$(clash_library_dir)/scripts/core/alias.sh"
 }
 
 bash_completion_entry_file() {
-  if [ "$INSTALL_SCOPE" = "system" ]; then
-    echo "$(completion_dir)/clash-for-linux-completion.bash"
-  else
-    echo "$(completion_dir)/completion.bash"
-  fi
+  echo "$(completion_dir)/completion.bash"
 }
 
 zsh_completion_entry_file() {
-  if [ "$INSTALL_SCOPE" = "system" ]; then
-    echo "$(completion_dir)/clash-for-linux-completion.zsh"
-  else
-    echo "$(completion_dir)/completion.zsh"
-  fi
+  echo "$(completion_dir)/completion.zsh"
 }
 
 clashctl_entry_target() {
@@ -2726,6 +2814,19 @@ clash_entry_is_managed() {
   grep -Fqx "$(clash_entry_marker)" "$target" 2>/dev/null
 }
 
+write_installed_file() {
+  local target="$1" mode="$2" temp_file
+
+  mkdir -p "$(dirname "$target")" || return 1
+  temp_file="$(mktemp "${target}.XXXXXX")" || return 1
+  if [ ! -d "$target" ] && cat > "$temp_file" && chmod "$mode" "$temp_file" \
+    && mv -f "$temp_file" "$target"; then
+    return 0
+  fi
+  rm -f "$temp_file"
+  return 1
+}
+
 install_clash_entry() {
   local target bin_target existing_command=""
 
@@ -2746,223 +2847,173 @@ install_clash_entry() {
     return 0
   fi
 
-  cat > "$target" <<EOF
-#!/usr/bin/env bash
-$(clash_entry_marker)
-set -euo pipefail
-exec "$bin_target" "\$@"
-EOF
-  chmod +x "$target"
+  {
+    printf '%s\n' '#!/usr/bin/env bash' "$(clash_entry_marker)"
+    printf 'exec %q "$@"\n' "$bin_target"
+  } | write_installed_file "$target" 755
 }
 
-ensure_command_install_dir_in_shell_path() {
-  local install_dir shell_rc home_dir
+clash_library_files() {
+  printf '%s\n' \
+    scripts/core/{alias,clashctl,common,completion,config,proxy,runtime,settings,update}.sh \
+    scripts/init/{script,systemd,systemd-user}.sh
+}
 
-  install_dir="$(command_install_dir)"
+install_clash_library() {
+  local library_dir file
+  library_dir="$(clash_library_dir)"
 
-  case ":$PATH:" in
-    *":$install_dir:"*)
-      return 0
-      ;;
-  esac
+  while IFS= read -r file; do
+    write_installed_file "$library_dir/$file" 644 < "$PROJECT_DIR/$file" || return 1
+  done < <(clash_library_files)
+}
 
-  home_dir="$(user_home_dir)"
-  for shell_rc in "$home_dir/.bashrc" "$home_dir/.zshrc" "$home_dir/.profile"; do
-    [ -n "${shell_rc:-}" ] || continue
-    touch "$shell_rc"
-    if ! grep -Fq "$install_dir" "$shell_rc" 2>/dev/null; then
-      {
-        echo
-        echo "# clash-for-linux PATH"
-        echo "export PATH=\"$install_dir:\$PATH\""
-      } >> "$shell_rc"
-    fi
-  done
+remove_clash_library() {
+  local library_dir file
+  library_dir="$(clash_library_dir)"
+
+  while IFS= read -r file; do
+    rm -f "$library_dir/$file"
+  done < <(clash_library_files)
+  rmdir "$library_dir/scripts/core" "$library_dir/scripts/init" "$library_dir/scripts" "$library_dir" 2>/dev/null || true
 }
 
 install_clashctl_entry() {
-  local install_dir target bin_target
-  install_dir="$(command_install_dir)"
+  local target bin_target library_dir
   target="$(clashctl_entry_target)"
   bin_target="$(clashctl_bin_entry_target)"
+  library_dir="$(clash_library_dir)"
 
-  mkdir -p "$install_dir"
+  install_clash_library
 
-  cat > "$bin_target" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-exec bash "$PROJECT_DIR/scripts/core/clashctl.sh" "\$@"
-EOF
-  chmod +x "$bin_target"
+  {
+    printf '%s\n' '#!/usr/bin/env bash'
+    printf 'export CLASH_FOR_LINUX_INSTALL_PROJECT_DIR=%q\n' "$PROJECT_DIR"
+    printf 'export CLASH_FOR_LINUX_INSTALL_SCOPE=%q\n' "$INSTALL_SCOPE"
+    printf 'exec bash %q "$@"\n' "$library_dir/scripts/core/clashctl.sh"
+  } | write_installed_file "$bin_target" 755
 
-  cat > "$target" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-exec "$bin_target" "\$@"
-EOF
-  chmod +x "$target"
+  {
+    printf '%s\n' '#!/usr/bin/env bash'
+    printf 'exec %q "$@"\n' "$bin_target"
+  } | write_installed_file "$target" 755
 
   install_clash_entry
-  ensure_command_install_dir_in_shell_path
+}
+
+alias_command_names() {
+  printf '%s\n' \
+    clashon clashoff clashproxy clashsub clashls clashselect clashtest \
+    clashui clashsecret clashtun clashrelay clashupgrade clashmixin
 }
 
 install_alias_command_wrappers() {
-  local alias_file install_dir wrapper_name
+  local alias_file install_dir bin_target wrapper_name
 
   alias_file="$(alias_source_file)"
   install_dir="$(command_install_dir)"
+  bin_target="$(clashctl_bin_entry_target)"
 
   [ -f "$alias_file" ] || die "未找到 alias 脚本：$alias_file"
 
-  mkdir -p "$install_dir"
-
-  for wrapper_name in \
-    clashon \
-    clashoff \
-    clashproxy \
-    clashsub \
-    clashls \
-    clashselect \
-    clashtest \
-    clashui \
-    clashsecret \
-    clashtun \
-    clashrelay \
-    clashupgrade \
-    clashmixin
-  do
-    cat > "$install_dir/$wrapper_name" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-export CLASH_WRAPPER_EXEC="1"
-source "$alias_file"
-$wrapper_name "\$@"
-EOF
-    chmod +x "$install_dir/$wrapper_name"
-  done
+  while IFS= read -r wrapper_name; do
+    {
+      printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail' 'CLASH_WRAPPER_EXEC=1'
+      printf 'CLASH_FOR_LINUX_CLASHCTL=%q\n' "$bin_target"
+      printf 'source %q\n' "$alias_file"
+      printf '%s "$@"\n' "$wrapper_name"
+    } | write_installed_file "$install_dir/$wrapper_name" 755 || return 1
+  done < <(alias_command_names)
 }
 
-cleanup_legacy_shell_entries() {
-  local shell_rc home_dir
+remove_alias_command_wrappers() {
+  local install_dir wrapper_name
+  install_dir="$(command_install_dir)"
 
-  home_dir="$(user_home_dir)"
-  for shell_rc in "$home_dir/.bashrc" "$home_dir/.zshrc" "$home_dir/.profile"; do
-    [ -f "$shell_rc" ] || continue
+  while IFS= read -r wrapper_name; do
+    rm -f "$install_dir/$wrapper_name"
+  done < <(alias_command_names)
+}
 
-    sed -i '\|/root/clashctl/scripts/cmd/clashctl.sh|d' "$shell_rc" 2>/dev/null || true
-    sed -i '\|watch_proxy|d' "$shell_rc" 2>/dev/null || true
-    sed -i '\|/root/clashctl|d' "$shell_rc" 2>/dev/null || true
+remove_legacy_shell_files() {
+  local legacy_profile legacy_bash legacy_zsh legacy_completion
+
+  if [ "$INSTALL_SCOPE" = "system" ]; then
+    legacy_profile="/etc/profile.d/clash-for-linux.sh"
+    legacy_bash="/etc/profile.d/clash-for-linux-completion.bash"
+    legacy_zsh="/etc/profile.d/clash-for-linux-completion.zsh"
+  else
+    legacy_profile="$(user_home_dir)/.config/clash-for-linux/profile.sh"
+    legacy_bash="$(dirname "$legacy_profile")/completion.bash"
+    legacy_zsh="$(dirname "$legacy_profile")/completion.zsh"
+  fi
+
+  if grep -Fqx '# clash-for-linux shell entry' "$legacy_profile" 2>/dev/null; then
+    rm -f "$legacy_profile"
+  fi
+  for legacy_completion in "$legacy_bash" "$legacy_zsh"; do
+    if grep -q '^_clash_for_linux_project_dir=' "$legacy_completion" 2>/dev/null; then
+      rm -f "$legacy_completion"
+    fi
   done
 }
 
 install_shell_alias_entry() {
-  local profile_file alias_file shell_rc bash_completion_file zsh_completion_file home_dir system_zsh_rc clash_entry_managed
-
-  cleanup_legacy_shell_entries
-
-  profile_file="$(profile_entry_file)"
+  local alias_file clash_entry_managed="false"
   alias_file="$(alias_source_file)"
-  bash_completion_file="$(bash_completion_entry_file)"
-  zsh_completion_file="$(zsh_completion_entry_file)"
-  clash_entry_managed="false"
-  clash_entry_is_managed && clash_entry_managed="true"
 
-  mkdir -p "$(dirname "$profile_file")"
-  [ -f "$alias_file" ] || die "未找到 alias 脚本：$alias_file"
+  if clash_entry_is_managed; then
+    clash_entry_managed="true"
+  fi
 
-cat > "$profile_file" <<EOF
-#!/usr/bin/env bash
-# clash-for-linux shell entry
-export PATH="$(command_install_dir):\$PATH"
-export CLASH_FOR_LINUX_CLASH_ENTRY_MANAGED="$clash_entry_managed"
-
-if [ -z "\${CLASH_FOR_LINUX_SHELL_LOADED:-}" ] \
-  && [ -r "$alias_file" ] \
-  && { [ -n "\${BASH_VERSION:-}" ] || [ -n "\${ZSH_VERSION:-}" ]; }; then
-  export CLASH_FOR_LINUX_PROJECT_DIR="$PROJECT_DIR"
-  CLASH_FOR_LINUX_SHELL_LOADED="1"
-  source "$alias_file"
-fi
-
+  install_clashctl_completion
+  install_alias_command_wrappers
+  {
+    printf '%s\n' '# clash-for-linux shell entry'
+    printf '[ "${CLASH_FOR_LINUX_SHELL_LOADED:-}" != %q ] || return 0\n' "$PROJECT_DIR"
+    printf 'CLASH_FOR_LINUX_PROJECT_DIR=%q\n' "$PROJECT_DIR"
+    printf 'CLASH_FOR_LINUX_CLASHCTL=%q\n' "$(clashctl_bin_entry_target)"
+    printf 'CLASH_FOR_LINUX_CLASH_ENTRY_MANAGED=%q\n' "$clash_entry_managed"
+    printf 'if [ -r %q ]; then source %q; CLASH_FOR_LINUX_SHELL_LOADED=%q; fi\n' \
+      "$alias_file" "$alias_file" "$PROJECT_DIR"
+    cat <<EOF
 case "\$-" in
   *i*)
-    if [ -n "\${BASH_VERSION:-}" ] && [ -z "\${CLASH_FOR_LINUX_BASH_COMPLETION_LOADED:-}" ] && [ -f "$bash_completion_file" ]; then
-      export CLASH_FOR_LINUX_BASH_COMPLETION_LOADED="1"
-      source "$bash_completion_file"
-    elif [ -n "\${ZSH_VERSION:-}" ] && [ -z "\${CLASH_FOR_LINUX_ZSH_COMPLETION_LOADED:-}" ] && [ -f "$zsh_completion_file" ]; then
-      export CLASH_FOR_LINUX_ZSH_COMPLETION_LOADED="1"
-      source "$zsh_completion_file"
+    if [ -n "\${BASH_VERSION:-}" ]; then
+      source $(printf '%q' "$(bash_completion_entry_file)")
+    elif [ -n "\${ZSH_VERSION:-}" ]; then
+      source $(printf '%q' "$(zsh_completion_entry_file)")
     fi
     ;;
 esac
 EOF
-  chmod +x "$profile_file"
+  } | write_installed_file "$(profile_entry_file)" 644
 
-  home_dir="$(user_home_dir)"
-  for shell_rc in "$home_dir/.bashrc" "$home_dir/.zshrc" "$home_dir/.profile"; do
-    install_rc_source_block "$shell_rc" "$profile_file"
-  done
-
-  if [ "$INSTALL_SCOPE" = "system" ]; then
-    system_zsh_rc="$(system_zsh_rc_file 2>/dev/null || true)"
-    if [ -n "${system_zsh_rc:-}" ]; then
-      install_rc_source_block "$system_zsh_rc" "$profile_file"
-    fi
-  fi
-
-  install_alias_command_wrappers
+  remove_legacy_shell_files
 }
 
 install_clashctl_completion() {
-  local bash_target zsh_target
-
-  bash_target="$(bash_completion_entry_file)"
-  zsh_target="$(zsh_completion_entry_file)"
-
-  mkdir -p "$(dirname "$bash_target")"
-  mkdir -p "$(dirname "$zsh_target")"
-
-  bash "$PROJECT_DIR/scripts/core/clashctl.sh" completion bash > "$bash_target"
-  bash "$PROJECT_DIR/scripts/core/clashctl.sh" completion zsh > "$zsh_target"
-
-  chmod +x "$bash_target" "$zsh_target" 2>/dev/null || true
+  bash "$(clashctl_source)" completion bash | write_installed_file "$(bash_completion_entry_file)" 644
+  bash "$(clashctl_source)" completion zsh | write_installed_file "$(zsh_completion_entry_file)" 644
 }
 
 remove_clashctl_entry() {
   if clash_entry_is_managed; then
-    rm -f "$(clash_entry_target)" 2>/dev/null || true
+    rm -f "$(clash_entry_target)"
   fi
-  rm -f "$(clashctl_entry_target)" "$(clashctl_bin_entry_target)" 2>/dev/null || true
+  rm -f "$(clashctl_entry_target)" "$(clashctl_bin_entry_target)"
   remove_alias_command_wrappers
+  remove_clash_library
 }
 
 remove_shell_alias_entry() {
-  local profile_file system_zsh_rc
-  profile_file="$(profile_entry_file)"
-
-  if [ "$INSTALL_SCOPE" = "system" ]; then
-    system_zsh_rc="$(system_zsh_rc_file 2>/dev/null || true)"
-    if [ -n "${system_zsh_rc:-}" ]; then
-      remove_rc_source_block "$system_zsh_rc"
-    fi
-  fi
-
-  rm -f "$profile_file" 2>/dev/null || true
-
-  if [ "$INSTALL_SCOPE" = "user" ]; then
-    local shell_rc home_dir
-    home_dir="$(user_home_dir)"
-    for shell_rc in "$home_dir/.bashrc" "$home_dir/.zshrc" "$home_dir/.profile"; do
-      [ -f "$shell_rc" ] || continue
-      awk -v profile="$profile_file" '
-        index($0, profile) == 0 { print }
-      ' "$shell_rc" > "${shell_rc}.tmp" && mv "${shell_rc}.tmp" "$shell_rc"
-    done
-  fi
+  rm -f "$(profile_entry_file)"
+  rmdir "$(completion_dir)" 2>/dev/null || true
+  remove_legacy_shell_files
 }
 
 remove_clashctl_completion() {
-  rm -f "$(bash_completion_entry_file)" "$(zsh_completion_entry_file)" 2>/dev/null || true
+  rm -f "$(bash_completion_entry_file)" "$(zsh_completion_entry_file)"
 }
 
 install_has_subscription() {
@@ -2971,174 +3022,6 @@ install_has_subscription() {
 
 install_runtime_ready() {
   [ "$(read_runtime_event_value "RUNTIME_LAST_INSTALL_READY" 2>/dev/null || true)" = "true" ]
-}
-
-shell_rc_files() {
-  local home_dir
-
-  if [ "$INSTALL_SCOPE" = "system" ]; then
-    echo "/etc/profile.d/clash-for-linux.sh"
-    return 0
-  fi
-
-  home_dir="$(user_home_dir)"
-  echo "$home_dir/.bashrc"
-  echo "$home_dir/.zshrc"
-  echo "$home_dir/.profile"
-}
-
-user_local_bin_dir() {
-  echo "$(user_home_dir)/.local/bin"
-}
-
-command_install_dir() {
-  if [ "$INSTALL_SCOPE" = "system" ]; then
-    if is_openwrt; then
-      echo "/usr/bin"
-      return 0
-    fi
-    echo "/usr/local/bin"
-  else
-    echo "$(user_home_dir)/.local/bin"
-  fi
-}
-
-profile_entry_file() {
-  if [ "$INSTALL_SCOPE" = "system" ]; then
-    echo "/etc/profile.d/clash-for-linux.sh"
-  else
-    echo "$(user_home_dir)/.config/clash-for-linux/profile.sh"
-  fi
-}
-
-system_zsh_rc_file() {
-  local candidate
-
-  for candidate in /etc/zsh/zshrc /etc/zshrc; do
-    if [ -f "$candidate" ]; then
-      echo "$candidate"
-      return 0
-    fi
-  done
-
-  return 1
-}
-
-install_rc_source_block() {
-  local profile_file="$1"
-  local source_target="$2"
-  local marker_begin marker_end
-
-  marker_begin="# >>> clash-for-linux >>>"
-  marker_end="# <<< clash-for-linux <<<"
-
-  mkdir -p "$(dirname "$profile_file")"
-  touch "$profile_file"
-
-  awk -v begin="$marker_begin" -v end="$marker_end" '
-    $0 == begin {skip=1; next}
-    $0 == end {skip=0; next}
-    !skip {print}
-  ' "$profile_file" > "${profile_file}.tmp" && mv "${profile_file}.tmp" "$profile_file"
-
-  {
-    echo "$marker_begin"
-    echo "[ -f \"$source_target\" ] && source \"$source_target\""
-    echo "$marker_end"
-  } >> "$profile_file"
-}
-
-remove_rc_source_block() {
-  local profile_file="$1"
-  local marker_begin marker_end
-
-  marker_begin="# >>> clash-for-linux >>>"
-  marker_end="# <<< clash-for-linux <<<"
-
-  [ -f "$profile_file" ] || return 0
-
-  awk -v begin="$marker_begin" -v end="$marker_end" '
-    $0 == begin {skip=1; next}
-    $0 == end {skip=0; next}
-    !skip {print}
-  ' "$profile_file" > "${profile_file}.tmp" && mv "${profile_file}.tmp" "$profile_file"
-}
-
-install_user_local_bin_path_entry() {
-  local profile_file marker_begin marker_end path_dir
-
-  [ "$INSTALL_SCOPE" = "user" ] || return 0
-
-  path_dir="$(user_local_bin_dir)"
-  marker_begin="# >>> clash-for-linux-path >>>"
-  marker_end="# <<< clash-for-linux-path <<<"
-
-  while IFS= read -r profile_file; do
-    [ -n "${profile_file:-}" ] || continue
-    [ "$profile_file" = "/etc/profile.d/clash-for-linux.sh" ] && continue
-
-    mkdir -p "$(dirname "$profile_file")"
-    touch "$profile_file"
-
-    awk -v begin="$marker_begin" -v end="$marker_end" '
-      $0 == begin {skip=1; next}
-      $0 == end {skip=0; next}
-      !skip {print}
-    ' "$profile_file" > "${profile_file}.tmp" && mv "${profile_file}.tmp" "$profile_file"
-
-    {
-      echo "$marker_begin"
-      echo "case \":\$PATH:\" in"
-      echo "  *\":$path_dir:\"*) ;;"
-      echo "  *) export PATH=\"$path_dir:\$PATH\" ;;"
-      echo "esac"
-      echo "$marker_end"
-    } >> "$profile_file"
-  done < <(shell_rc_files)
-}
-
-remove_user_local_bin_path_entry() {
-  local profile_file marker_begin marker_end
-
-  [ "$INSTALL_SCOPE" = "user" ] || return 0
-
-  marker_begin="# >>> clash-for-linux-path >>>"
-  marker_end="# <<< clash-for-linux-path <<<"
-
-  while IFS= read -r profile_file; do
-    [ -n "${profile_file:-}" ] || continue
-    [ -f "$profile_file" ] || continue
-
-    awk -v begin="$marker_begin" -v end="$marker_end" '
-      $0 == begin {skip=1; next}
-      $0 == end {skip=0; next}
-      !skip {print}
-    ' "$profile_file" > "${profile_file}.tmp" && mv "${profile_file}.tmp" "$profile_file"
-  done < <(shell_rc_files)
-}
-
-remove_alias_command_wrappers() {
-  local install_dir wrapper_name
-
-  install_dir="$(command_install_dir)"
-
-  for wrapper_name in \
-    clashon \
-    clashoff \
-    clashproxy \
-    clashsub \
-    clashls \
-    clashselect \
-    clashtest \
-    clashui \
-    clashsecret \
-    clashtun \
-    clashrelay \
-    clashupgrade \
-    clashmixin
-  do
-    rm -f "$install_dir/$wrapper_name" 2>/dev/null || true
-  done
 }
 
 install_status_text() {
@@ -3285,7 +3168,7 @@ install_default_next_action() {
       ;;
     stopped)
       if install_has_subscription; then
-        echo "clashon"
+        echo "clash on"
       else
         echo "clash add <订阅链接>"
       fi
@@ -3294,7 +3177,7 @@ install_default_next_action() {
       if status_is_running 2>/dev/null; then
         echo "clash status"
       else
-        echo "clashon"
+        echo "clash on"
       fi
       ;;
     broken)
@@ -3364,7 +3247,7 @@ install_runtime_brief_line() {
 }
 
 print_install_summary() {
-  local clashctl_file
+  local clashctl_file main_command
   local kernel_text project_path arch_text install_actor install_scope_text
   local env_mode env_mode_text os_variant backend_text subscription_text node_count runtime_file
 
@@ -3430,9 +3313,11 @@ print_install_summary() {
   echo "📁 安装路径：$project_path"
   echo "👤 安装方式：${install_actor} / ${install_scope_text:-unknown}"
   if clash_entry_is_managed; then
-    echo "⌨️ 主命令：clash"
+    main_command="clash"
+    echo "⌨️ 主命令：$main_command"
   else
-    echo "⚠️ 主命令：clash 同名冲突，未由本项目接管（兼容入口 clashctl 仍可用）"
+    main_command="clashctl"
+    echo "⚠️ 主命令：clash 同名冲突，请使用 $main_command"
   fi
   echo "🔧 运行后端：${backend_text:-unknown}"
   echo "📦 订阅：$subscription_text"
@@ -3456,6 +3341,17 @@ print_install_summary() {
   fi
 
   echo
-  echo "💡 clashon / clashoff 为 shell 快捷入口；新终端会自动生效"
-  echo "💡 当前终端若暂不可用，请先使用 clash on / clash off"
+  echo "⌨️ 命令目录：$(command_install_dir)"
+  if [ -n "${PROJECT_SETTINGS_FILE:-}" ]; then
+    echo "🛠 配置文件：$PROJECT_SETTINGS_FILE"
+  fi
+  case ":${PATH:-}:" in
+    *":$(command_install_dir):"*) ;;
+    *) echo "💡 当前 PATH 未包含命令目录，可直接执行 $(command_install_dir)/$main_command --help 或将命令目录加入当前会话的 PATH" ;;
+  esac
+  if [ "${INSTALL_SHELL_PROXY_REQUESTED:-false}" = "true" ]; then
+    echo "💡 已启用终端自动代理，请新开一个终端后执行 $main_command on"
+  else
+    echo "💡 开启代理：$main_command on。启用终端自动代理：$main_command shell enable"
+  fi
 }

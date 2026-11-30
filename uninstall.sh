@@ -119,12 +119,24 @@ remove_project_dir() {
 init_project_context "$PROJECT_DIR"
 load_env_if_exists
 detect_install_scope auto
+installed_scope="$(read_runtime_value "INSTALL_SCOPE" 2>/dev/null || true)"
+case "$installed_scope" in
+  user) detect_install_scope user ;;
+  system)
+    [ "$(id -u)" -eq 0 ] || die "系统级安装请执行 sudo bash uninstall.sh"
+    detect_install_scope system
+    ;;
+esac
 
 if [ "$REMOVE_PROJECT" = "true" ]; then
   confirm_remove_project || {
     echo "已取消移走项目目录" >&2
     exit 1
   }
+fi
+
+if [ -z "${SUDO_USER:-}" ]; then
+  configure_shell_proxy_hooks remove || warn "部分 Shell 自动代理配置清理失败"
 fi
 
 SYSTEM_PROXY_CLOSED="unknown"

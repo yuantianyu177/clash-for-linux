@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # shellcheck source=scripts/core/common.sh
-source "${PROJECT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}/scripts/core/common.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 proxy_host() {
   echo "${CLASH_PROXY_HOST:-127.0.0.1}"
@@ -29,6 +29,32 @@ proxy_socks_url() {
 
 proxy_no_proxy_value() {
   echo "${NO_PROXY_DEFAULT:-127.0.0.1,localhost,::1}"
+}
+
+proxy_url_encode() {
+  local LC_ALL=C value="$1" character index
+
+  for ((index=0; index<${#value}; index++)); do
+    character="${value:index:1}"
+    case "$character" in
+      [a-zA-Z0-9.~_-]) printf '%s' "$character" ;;
+      *) printf '%%%02X' "'$character" ;;
+    esac
+  done
+}
+
+proxy_environment_values() {
+  local port host credentials userinfo=""
+
+  port="$(runtime_config_mixed_port)" || return 1
+  host="$(url_host_bracket_if_needed "$(proxy_host)")" || return 1
+  if credentials="$(proxy_config_credentials)"; then
+    userinfo="$(proxy_url_encode "${credentials%%:*}"):$(proxy_url_encode "${credentials#*:}")@"
+  elif [ "$?" -ne 1 ]; then
+    return 1
+  fi
+  printf 'http://%s%s:%s\tsocks5://%s%s:%s\t%s\n' \
+    "$userinfo" "$host" "$port" "$userinfo" "$host" "$port" "$(proxy_no_proxy_value)"
 }
 
 system_proxy_env_file() {
@@ -87,6 +113,9 @@ system_proxy_http_value() {
 system_proxy_matches_runtime() {
   local expected actual
 
+  if proxy_config_credentials >/dev/null 2>&1; then
+    return 1
+  fi
   expected="$(proxy_http_url 2>/dev/null || true)"
   actual="$(system_proxy_http_value 2>/dev/null || true)"
 
@@ -142,6 +171,13 @@ system_proxy_write_block() {
 }
 
 system_proxy_enable() {
+  if proxy_config_credentials >/dev/null 2>&1; then
+    # Do not put authenticated proxy URLs in the machine-wide environment.
+    if [ "$(system_proxy_status)" = "on" ]; then
+      system_proxy_disable || return $?
+    fi
+    return 3
+  fi
   system_proxy_supported || return 2
   system_proxy_write_block "on"
   write_runtime_value "RUNTIME_BOOT_PROXY_KEEP" "true"

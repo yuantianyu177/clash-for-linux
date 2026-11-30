@@ -20,7 +20,9 @@ test_project="$tmp_dir/project"
 FIXTURE_PROFILE_FILE="$tmp_dir/clash-for-linux.sh"
 FIXTURE_ALIAS_FILE="$test_project/scripts/core/alias.sh"
 FIXTURE_BIN_DIR="$tmp_dir/bin"
-FIXTURE_ZSH_RC="$tmp_dir/etc/zsh/zshrc"
+FIXTURE_ZSH_RC="$tmp_dir/home/.zshrc"
+mkdir -p "$(dirname "$FIXTURE_ZSH_RC")"
+printf '%s\n' '# existing Zsh config' > "$FIXTURE_ZSH_RC"
 
 mkdir -p "$(dirname "$FIXTURE_ALIAS_FILE")" "$test_project/runtime" "$FIXTURE_BIN_DIR"
 cp "$PROJECT_DIR/scripts/core/alias.sh" "$FIXTURE_ALIAS_FILE"
@@ -36,15 +38,12 @@ EOF
 chmod +x "$FIXTURE_BIN_DIR/clashctl-bin"
 
 PROJECT_DIR="$test_project"
-INSTALL_SCOPE="system"
-cleanup_legacy_shell_entries() { :; }
+INSTALL_SCOPE="user"
 profile_entry_file() { echo "$FIXTURE_PROFILE_FILE"; }
 alias_source_file() { echo "$FIXTURE_ALIAS_FILE"; }
-bash_completion_entry_file() { echo "$tmp_dir/completion.bash"; }
-zsh_completion_entry_file() { echo "$tmp_dir/completion.zsh"; }
 command_install_dir() { echo "$FIXTURE_BIN_DIR"; }
 user_home_dir() { echo "$tmp_dir/home"; }
-system_zsh_rc_file() { echo "$FIXTURE_ZSH_RC"; }
+install_clashctl_completion() { :; }
 install_alias_command_wrappers() { :; }
 
 install_shell_alias_entry
@@ -64,7 +63,7 @@ if ! output="$(
       clashon >/dev/null
       printf "%s\n" "$http_proxy"
       printf "%s\n" "$all_proxy"
-    ' zsh "$FIXTURE_ZSH_RC" 2>&1
+    ' zsh "$FIXTURE_PROFILE_FILE" 2>&1
 )"; then
   echo "not ok - zsh should load current-shell proxy functions" >&2
   printf '%s\n' "$output" >&2
@@ -96,7 +95,7 @@ if ! restore_output="$(
       else
         echo "unset"
       fi
-    ' zsh "$FIXTURE_ZSH_RC" 2>&1
+    ' zsh "$FIXTURE_PROFILE_FILE" 2>&1
 )"; then
   echo "not ok - zsh should restore and clear current-shell proxy variables" >&2
   printf '%s\n' "$restore_output" >&2
@@ -115,8 +114,8 @@ fi
 
 remove_shell_alias_entry
 
-if grep -Fq '# >>> clash-for-linux >>>' "$FIXTURE_ZSH_RC"; then
-  echo "not ok - uninstall should remove the system zsh source block" >&2
+if [ "$(cat "$FIXTURE_ZSH_RC")" != '# existing Zsh config' ]; then
+  echo "not ok - install and uninstall should leave the Zsh startup file alone" >&2
   exit 1
 fi
 

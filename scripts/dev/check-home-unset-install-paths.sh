@@ -17,7 +17,7 @@ output="$(
   '
 )"
 
-if printf '%s\n' "$output" | grep -Eq '/\.config/clash-for-linux|/\.local/bin'; then
+if printf '%s\n' "$output" | grep -Eq '/\.local/(share/clash-for-linux|bin)'; then
   echo "ok - user install paths resolve when HOME is unset"
 else
   echo "not ok - missing user install path output" >&2

@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 
 _clashctl_real() {
+  if [ -n "${CLASH_FOR_LINUX_CLASHCTL:-}" ]; then
+    "$CLASH_FOR_LINUX_CLASHCTL" "$@"
+    return $?
+  fi
+
   if command -v clashctl-bin >/dev/null 2>&1; then
     clashctl-bin "$@"
     return $?
@@ -11,6 +16,11 @@ _clashctl_real() {
 
 _clashctl_real_on() {
   local project_dir clashctl_script
+
+  if [ -n "${CLASH_FOR_LINUX_CLASHCTL:-}" ]; then
+    _clashctl_real on "$@"
+    return $?
+  fi
 
   project_dir="$(_clash_alias_project_dir)"
   clashctl_script="$project_dir/scripts/core/clashctl.sh"
@@ -25,6 +35,11 @@ _clashctl_real_on() {
 
 _clashctl_real_on_target() {
   local project_dir clashctl_script
+
+  if [ -n "${CLASH_FOR_LINUX_CLASHCTL:-}" ]; then
+    printf '%s on\n' "$CLASH_FOR_LINUX_CLASHCTL"
+    return 0
+  fi
 
   project_dir="$(_clash_alias_project_dir)"
   clashctl_script="$project_dir/scripts/core/clashctl.sh"
@@ -83,9 +98,14 @@ _clash_alias_env_value() {
 }
 
 _clash_alias_shell_auto_restore_enabled() {
-  local value
+  local value settings_file
 
-  value="$(_clash_alias_env_value CLASH_SHELL_AUTO_RESTORE_PROXY)"
+  value="${CLASH_SHELL_AUTO_RESTORE_PROXY:-}"
+  if [ -z "$value" ]; then
+    settings_file="$(_clash_alias_project_dir)/runtime/config.settings"
+    value="$(sed -n 's/^CLASH_SHELL_AUTO_RESTORE_PROXY=//p' "$settings_file" 2>/dev/null || true)"
+  fi
+  [ -n "$value" ] || value="$(_clash_alias_env_value CLASH_SHELL_AUTO_RESTORE_PROXY)"
   case "${value:-true}" in
     false|False|FALSE|0|no|No|NO|off|Off|OFF)
       return 1
@@ -203,16 +223,28 @@ _clash_alias_export_proxy_values() {
   export ALL_PROXY="$all_url"
   export no_proxy="$no_proxy"
   export NO_PROXY="$no_proxy"
+  export CLASH_FOR_LINUX_SHELL_PROXY_PROJECT="$(_clash_alias_project_dir)"
 }
 
 _clash_alias_export_proxy() {
+  local settings http_url socks_url no_proxy
+
+  if [ -n "${CLASH_FOR_LINUX_CLASHCTL:-}" ]; then
+    settings="$(_clashctl_real proxy env 2>/dev/null)" || return 1
+    if [ -n "$settings" ]; then
+      IFS=$'\t' read -r http_url socks_url no_proxy <<< "$settings"
+      [[ "$http_url" == http://* && "$socks_url" == socks5://* ]] || return 1
+      _clash_alias_export_proxy_values "$http_url" "$http_url" "$socks_url" "$no_proxy"
+      return $?
+    fi
+  fi
   _clash_alias_export_system_proxy || _clash_alias_export_runtime_proxy
 }
 
 _clash_alias_unset_shell_proxy() {
   unset \
     http_proxy https_proxy HTTP_PROXY HTTPS_PROXY \
-    all_proxy ALL_PROXY no_proxy NO_PROXY
+    all_proxy ALL_PROXY no_proxy NO_PROXY CLASH_FOR_LINUX_SHELL_PROXY_PROJECT
 }
 
 _clash_alias_status_next() {
@@ -297,14 +329,24 @@ _clash_alias_run_off() {
 }
 
 _clash_alias_auto_restore_proxy() {
-  _clash_alias_shell_auto_restore_enabled || return 0
-  _clash_alias_persist_enabled || return 0
+  if ! _clash_alias_shell_auto_restore_enabled || ! _clash_alias_persist_enabled; then
+    if [ -n "${CLASH_FOR_LINUX_SHELL_PROXY_PROJECT:-}" ] \
+      && [ "$CLASH_FOR_LINUX_SHELL_PROXY_PROJECT" = "$(_clash_alias_project_dir)" ]; then
+      _clash_alias_unset_shell_proxy
+    fi
+    return 0
+  fi
   _clash_alias_export_proxy || return 0
 
   return 0
 }
 
 _clash_command() {
+  if [ "${CLASH_WRAPPER_EXEC:-0}" = "1" ]; then
+    _clashctl_real "$@"
+    return $?
+  fi
+
   case "${1:-}" in
     on)
       shift || true
@@ -313,6 +355,13 @@ _clash_command() {
     off)
       shift || true
       _clash_alias_run_off "$@"
+      ;;
+    restart)
+      shift || true
+      CLASH_ALIAS_CALL=1 _clashctl_real restart "$@" || return $?
+      if [ "$#" -eq 0 ]; then
+        _clash_alias_after_on
+      fi
       ;;
     proxy)
       case "${2:-}" in
@@ -326,7 +375,7 @@ _clash_command() {
           _clash_alias_proxy_off
           _clash_alias_print_sep
           echo "🧹 系统代理已关闭"
-          ui_blank
+          _clash_alias_print_sep
           ;;
         *)
           _clashctl_real "$@"
@@ -396,7 +445,7 @@ clashproxy() {
       ;;
     *)
       echo "📜 用法：clashproxy [show|on|off|groups|current|nodes|select]"
-      echo "💡 主路径切节点请使用：clashselect 或 clash select"
+      echo "💡 切换节点请使用：clash select"
       return 2
       ;;
   esac
@@ -460,4 +509,6 @@ clashmixin() {
 
 # shell 被 source 后做轻量恢复：
 # 若上次 clashon 持久化开启，则新终端自动恢复当前 shell 代理变量。
-_clash_alias_auto_restore_proxy
+if [ "${CLASH_WRAPPER_EXEC:-0}" != "1" ]; then
+  _clash_alias_auto_restore_proxy
+fi
