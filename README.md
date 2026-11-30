@@ -67,7 +67,7 @@ bash install.sh user --offline
 ### 从源码安装
 
 ```
-git clone --branch master --depth 1 https://ghfast.top/https://github.com/wnlen/clash-for-linux.git
+git clone --branch main --depth 1 https://ghfast.top/https://github.com/yuantianyu177/clash-for-linux.git
 cd clash-for-linux
 bash install.sh
 ```
@@ -326,7 +326,7 @@ clash boot proxy on|off|status
 
 ```bash
 cd /root
-git clone --branch master --depth 1 https://ghfast.top/https://github.com/wnlen/clash-for-linux.git
+git clone --branch main --depth 1 https://ghfast.top/https://github.com/yuantianyu177/clash-for-linux.git
 cd clash-for-linux
 ```
 
@@ -468,7 +468,7 @@ CLASH_GH_PROXY=https://ghfast.top
 该开关只控制 `bash install.sh`、`clash update`、`clash upgrade` 等脚本下载的 GitHub 资源，不会改变此前用于获取项目代码的 `git clone` 地址。如需从原站克隆，请使用：
 
 ```bash
-git clone --branch master --depth 1 https://github.com/wnlen/clash-for-linux.git
+git clone --branch main --depth 1 https://github.com/yuantianyu177/clash-for-linux.git
 ```
 
 ### 内置运行依赖
@@ -579,7 +579,7 @@ clash upgrade clash
 
 ### 维护者发布流程
 
-GitHub Actions 在 PR 和 `main`、`master` 分支推送时运行语法和回归检查。向项目仓库推送新的 `vX.Y.Z` 标签会构建并验证三个架构的安装包，随后发布 GitHub Release 和 `SHA256SUMS`。也可以在 Actions 手动运行 **CI and Release** 预览构建产物。手动运行的压缩包可从该次运行的 Artifacts 下载。
+GitHub Actions 在 PR 和 `main` 分支推送时运行语法和回归检查。向项目仓库推送新的 `vX.Y.Z` 标签会构建并验证三个架构的安装包，随后发布 GitHub Release 和 `SHA256SUMS`。也可以在 Actions 手动运行 **CI and Release** 预览构建产物。手动运行的压缩包可从该次运行的 Artifacts 下载。
 
 本地运行 `bash scripts/package-release.sh amd64` 会打包当前 Git 提交，并使用与安装器相同的默认 GitHub 镜像策略。GitHub Actions 的发布构建从上游 GitHub 直接获取依赖。
 
